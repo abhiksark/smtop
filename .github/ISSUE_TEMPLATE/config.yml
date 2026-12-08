@@ -1,0 +1,9 @@
+# .github/ISSUE_TEMPLATE/config.yml
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# SPDX-FileCopyrightText: 2026 The smtop authors
+
+blank_issues_enabled: false
+contact_links:
+  - name: Security report
+    url: https://github.com/abhiksark/smtop/blob/main/SECURITY.md
+    about: Report vulnerabilities privately, following SECURITY.md. Do not open a public issue.

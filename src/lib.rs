@@ -49,14 +49,19 @@ where
             return code;
         }
     };
-    let text = match cli.command {
-        Some(Command::Doctor) => doctor::report(probe),
-        None => format!(
-            "smtop {}: the live view is not built yet. Run \"smtop doctor\" for a node report.\n",
-            env!("CARGO_PKG_VERSION")
+    match cli.command {
+        Some(Command::Doctor) => match doctor::write_report(probe, out) {
+            Ok(()) => 0,
+            Err(_) => 1,
+        },
+        None => write_out(
+            out,
+            &format!(
+                "smtop {}: the live view is not built yet. Run \"smtop doctor\" for a node report.\n",
+                env!("CARGO_PKG_VERSION")
+            ),
         ),
-    };
-    write_out(out, &text)
+    }
 }
 
 /// Writes `text` to `out`; returns 0, or 1 if the write fails.
@@ -120,6 +125,13 @@ mod tests {
     #[test]
     fn write_failure_exits_1() {
         assert_eq!(run_with(["smtop"], &NullProbe, &mut BrokenPipe), 1);
+    }
+    #[test]
+    fn doctor_write_failure_exits_1() {
+        assert_eq!(
+            run_with(["smtop", "doctor"], &NullProbe, &mut BrokenPipe),
+            1
+        );
     }
     #[test]
     fn test_fakes_answer_errors() {

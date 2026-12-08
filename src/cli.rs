@@ -7,31 +7,32 @@
 use crate::ui::palette::ColorScheme;
 use clap::{Parser, Subcommand, ValueEnum};
 
-/// Terminal monitor for NVIDIA datacenter GPUs, built on DCGM profiling counters.
+/// Terminal monitor for NVIDIA datacenter GPUs, built on DCGM profiling
+/// counters (the live view is not built yet).
 #[derive(Debug, Parser)]
-#[command(version, about)]
+#[command(version)]
 pub struct Cli {
     /// Subcommand to run instead of the live view.
     #[command(subcommand)]
     pub command: Option<Command>,
 
-    /// Seconds between samples (0.1 to 60).
+    /// Seconds between samples, from 0.1 to 60 (not built yet).
     #[arg(long, default_value_t = 1.0, value_parser = parse_interval)]
     pub interval: f64,
 
-    /// Run on synthetic data instead of a real node.
+    /// Run on synthetic data instead of a real node (not built yet).
     #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "train")]
     pub demo: Option<Scenario>,
 
-    /// Number of simulated GPUs (1 to 8); needs --demo.
+    /// Number of simulated GPUs, from 1 to 8; needs --demo (not built yet).
     #[arg(long, requires = "demo", value_parser = clap::value_parser!(u8).range(1..=8))]
     pub gpus: Option<u8>,
 
-    /// Simulate MIG partitions; needs --demo.
+    /// Simulate MIG partitions; needs --demo (not built yet).
     #[arg(long, requires = "demo")]
     pub mig: bool,
 
-    /// How values map to colors.
+    /// How values map to colors (not built yet).
     #[arg(long, value_enum, default_value_t = ColorScheme::Heat)]
     pub colors: ColorScheme,
 }
@@ -65,6 +66,7 @@ fn parse_interval(s: &str) -> Result<f64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
 
     #[test]
     #[allow(clippy::float_cmp)]
@@ -124,6 +126,13 @@ mod tests {
                 .colors,
             ColorScheme::Metric
         );
+    }
+    #[test]
+    fn help_marks_what_is_not_built() {
+        let help = Cli::command().render_long_help().to_string();
+        assert!(help.contains("(the live view is not built yet)"));
+        assert_eq!(help.matches("(not built yet)").count(), 5);
+        assert!(help.contains("doctor  Print a report about this node"));
     }
     #[test]
     fn doctor_subcommand() {

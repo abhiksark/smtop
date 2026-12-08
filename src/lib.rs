@@ -5,9 +5,7 @@
 //! smtop: a terminal monitor for NVIDIA datacenter GPUs.
 
 use std::ffi::OsString;
-use std::io::{self, Write};
-use std::path::Path;
-use std::time::Duration;
+use std::io::Write;
 
 use clap::Parser;
 
@@ -22,37 +20,19 @@ pub mod snapshot;
 pub mod source;
 pub mod ui;
 
-/// Stand-in for the real probe, which arrives with the doctor report.
-struct PendingProbe;
-
-impl doctor::Probe for PendingProbe {
-    fn run(&self, _: &str, _: &[&str], _: Duration) -> Result<String, String> {
-        Err("not built yet".into())
-    }
-    fn read(&self, _: &Path) -> io::Result<String> {
-        Err(io::ErrorKind::Unsupported.into())
-    }
-    fn list(&self, _: &Path) -> io::Result<Vec<String>> {
-        Err(io::ErrorKind::Unsupported.into())
-    }
-    fn http_get(&self, _: &str, _: &str, _: Duration) -> Result<String, String> {
-        Err("not built yet".into())
-    }
-}
-
 /// Runs smtop with `args` against this node and returns the exit code.
 pub fn run<I, T>(args: I) -> u8
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    run_with(args, &PendingProbe, &mut std::io::stdout())
+    run_with(args, &doctor::System, &mut std::io::stdout())
 }
 
 /// Runs smtop with `args`, reading the node through `probe` and writing to `out`.
 ///
 /// Returns 0 on success and 2 on a usage error.
-pub fn run_with<I, T>(args: I, _probe: &dyn doctor::Probe, out: &mut dyn Write) -> u8
+pub fn run_with<I, T>(args: I, probe: &dyn doctor::Probe, out: &mut dyn Write) -> u8
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
@@ -70,7 +50,7 @@ where
         }
     };
     let text = match cli.command {
-        Some(Command::Doctor) => "smtop doctor: not built yet\n".to_owned(),
+        Some(Command::Doctor) => doctor::report(probe),
         None => format!(
             "smtop {}: the live view is not built yet. Run \"smtop doctor\" for a node report.\n",
             env!("CARGO_PKG_VERSION")
@@ -89,6 +69,10 @@ fn write_out(out: &mut dyn Write, text: &str) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+    use std::path::Path;
+    use std::time::Duration;
+
     use super::*;
 
     struct NullProbe;
@@ -136,15 +120,6 @@ mod tests {
     #[test]
     fn write_failure_exits_1() {
         assert_eq!(run_with(["smtop"], &NullProbe, &mut BrokenPipe), 1);
-    }
-    #[test]
-    fn pending_probe_answers_errors() {
-        let p = PendingProbe;
-        let d = Duration::from_secs(1);
-        assert!(doctor::Probe::run(&p, "x", &[], d).is_err());
-        assert!(doctor::Probe::read(&p, Path::new("/")).is_err());
-        assert!(doctor::Probe::list(&p, Path::new("/")).is_err());
-        assert!(doctor::Probe::http_get(&p, "a", "/", d).is_err());
     }
     #[test]
     fn test_fakes_answer_errors() {

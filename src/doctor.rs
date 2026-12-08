@@ -4,18 +4,22 @@
 
 //! The `smtop doctor` node report.
 
-use std::fmt::Write as _;
-use std::io::{self, Read, Write as _};
+use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 /// Access to the node, so the report can be tested without one.
 pub trait Probe {
-    /// Ok(stdout) or Err(reason): `not found`, `exit <code>: <stderr first line>`, or `timed out after <n> s`.
+    /// Ok(stdout) or Err(reason).
+    ///
+    /// The reason is one of `<program> not found`; `exit <code>: <line>`, with the
+    /// first non-empty line of stderr, else of stdout; `exit <code>` when both are
+    /// empty; `timed out after <n> s`; or `timed out after <n> s (process did not
+    /// exit)` when the killed process is stuck.
     ///
     /// # Errors
     ///
@@ -59,6 +63,7 @@ const DMON: Duration = Duration::from_secs(20);
 const EXPORTER: Duration = Duration::from_secs(5);
 const EXPORTER_ADDR: &str = "127.0.0.1:9400";
 const MAX_ANCESTRY_STEPS: usize = 32;
+const LDCONFIG: [&str; 3] = ["ldconfig", "/sbin/ldconfig", "/usr/sbin/ldconfig"];
 
 /// The real node: spawns programs, reads files, opens sockets.
 pub struct System;
@@ -72,23 +77,22 @@ impl Probe for System {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| match e.kind() {
-                io::ErrorKind::NotFound => "not found".to_owned(),
+                io::ErrorKind::NotFound => not_found(program),
                 _ => e.to_string(),
             })?;
         let stdout = drain(child.stdout.take());
         let stderr = drain(child.stderr.take());
-        let deadline = Instant::now() + timeout;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() < deadline => thread::sleep(POLL),
-                Ok(None) => {
-                    // Best effort: the child may already be gone.
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("timed out after {} s", timeout.as_secs()));
-                }
-                Err(e) => return Err(e.to_string()),
+        let status = match wait_for(|| child.try_wait(), timeout) {
+            Ok(Some(status)) => status,
+            Ok(None) => {
+                // Best effort: the child may already be gone.
+                let _ = child.kill();
+                return Err(after_kill(timeout, KILL_GRACE, || child.try_wait()));
+            }
+            Err(e) => {
+                // Best effort: do not leave a child running that can no longer be watched.
+                let _ = child.kill();
+                return Err(e.to_string());
             }
         };
         // A grandchild can keep the pipes open; do not wait on it for long.
@@ -100,10 +104,7 @@ impl Probe for System {
             let code = status
                 .code()
                 .map_or_else(|| "signal".to_owned(), |c| c.to_string());
-            Err(format!(
-                "exit {code}: {}",
-                stderr.lines().next().unwrap_or("")
-            ))
+            Err(exit_reason(&code, &stdout, &stderr))
         }
     }
 
@@ -153,6 +154,59 @@ impl Probe for System {
 const POLL: Duration = Duration::from_millis(50);
 const DRAIN_GRACE: Duration = Duration::from_secs(1);
 
+const KILL_GRACE: Duration = Duration::from_secs(2);
+
+/// The reason [`Probe::run`] gives when `program` cannot be started.
+fn not_found(program: &str) -> String {
+    format!("{program} not found")
+}
+
+/// Polls `poll` until it returns an exit status, or `limit` passes (`Ok(None)`).
+fn wait_for(
+    mut poll: impl FnMut() -> io::Result<Option<ExitStatus>>,
+    limit: Duration,
+) -> io::Result<Option<ExitStatus>> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = poll()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        thread::sleep(POLL);
+    }
+}
+
+/// The reason for a child killed at its `timeout`, after polling it for at most `grace`.
+///
+/// A child in uninterruptible sleep (nvidia-smi on a GPU that fell off the bus)
+/// does not die on SIGKILL until its system call returns, so it is left behind
+/// unreaped rather than waited on without a limit.
+fn after_kill(
+    timeout: Duration,
+    grace: Duration,
+    poll: impl FnMut() -> io::Result<Option<ExitStatus>>,
+) -> String {
+    let reason = format!("timed out after {} s", timeout.as_secs());
+    match wait_for(poll, grace) {
+        Ok(Some(_)) => reason,
+        Ok(None) | Err(_) => format!("{reason} (process did not exit)"),
+    }
+}
+
+/// `exit <code>: <line>` with the first non-empty line of `stderr`, else of
+/// `stdout` (dcgmi and nvidia-smi print their errors there), or `exit <code>`.
+fn exit_reason(code: &str, stdout: &str, stderr: &str) -> String {
+    fn first(text: &str) -> Option<&str> {
+        text.lines().map(str::trim).find(|l| !l.is_empty())
+    }
+    match first(stderr).or_else(|| first(stdout)) {
+        Some(line) => format!("exit {code}: {line}"),
+        None => format!("exit {code}"),
+    }
+}
+
 /// Reads `pipe` to the end on a thread; the text arrives on the returned channel.
 fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<String> {
     let (tx, rx) = mpsc::channel();
@@ -180,74 +234,90 @@ pub(crate) fn parse_ppid(stat: &str) -> Option<u32> {
 /// Builds the whole report. Never fails: a probe that fails is written into its section.
 #[must_use]
 pub fn report(p: &dyn Probe) -> String {
-    let mut out = format!(
-        "smtop doctor {}\nnote: this report lists GPU processes' command lines; remove anything private before sharing it.\n",
+    let mut out = Vec::new();
+    // Writing to a Vec cannot fail.
+    let _ = write_report(p, &mut out);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Writes the report to `out`, flushing each section as soon as it is complete,
+/// so a slow probe shows progress and an interrupted run keeps what was printed.
+///
+/// A probe that fails is written into its section.
+///
+/// # Errors
+///
+/// Returns the first error from writing to `out`; the report stops there.
+pub fn write_report(p: &dyn Probe, out: &mut dyn Write) -> io::Result<()> {
+    writeln!(
+        out,
+        "smtop doctor {}\nnote: this report lists GPU processes' command lines; remove anything private before sharing it.",
         env!("CARGO_PKG_VERSION")
-    );
-    section(&mut out, "system", Ok(system(p)));
-    section(&mut out, "libdcgm", libdcgm(p));
+    )?;
+    out.flush()?;
+    section(out, "system", Ok(system(p)))?;
+    section(out, "libdcgm", libdcgm(p))?;
     let smi = |args: &[&str]| p.run("nvidia-smi", args, SHORT);
-    section(&mut out, "dcgm", p.run("dcgmi", &["-v"], SHORT));
+    section(out, "dcgm", p.run("dcgmi", &["-v"], SHORT))?;
     section(
-        &mut out,
+        out,
         "gpus",
         smi(&[
             "--query-gpu=index,name,uuid,pci.bus_id,driver_version,mig.mode.current",
             "--format=csv",
         ]),
-    );
-    section(&mut out, "topology", smi(&["topo", "-m"]));
-    section(&mut out, "nvlink", smi(&["nvlink", "-s"]));
-    section(
-        &mut out,
-        "profiling groups",
-        p.run("dcgmi", &["profile", "-l"], SHORT),
-    );
+    )?;
+    section(out, "topology", smi(&["topo", "-m"]))?;
+    section(out, "nvlink", smi(&["nvlink", "-s"]))?;
+    let profile = p.run("dcgmi", &["profile", "-l"], SHORT);
+    // `dcgmi profile -l` is the host engine probe: when it fails, every field
+    // call would fail the same way, one slow call at a time.
+    let engine_up = profile.is_ok();
+    section(out, "profiling groups", profile)?;
     for ids in DMON_GROUPS {
-        let title = format!("dmon {ids}");
-        section(&mut out, &title, dmon(p, ids));
+        section(out, &format!("dmon {ids}"), dmon(p, ids, engine_up))?;
     }
-    section(&mut out, "infiniband", Ok(infiniband(p)));
-    section(&mut out, "gpu processes", gpu_processes(p));
-    out.push_str("== dcgm-exporter ==\n");
+    section(out, "infiniband", Ok(infiniband(p)))?;
+    section(out, "gpu processes", gpu_processes(p))?;
     match p.http_get(EXPORTER_ADDR, "/metrics", EXPORTER) {
         Ok(body) => {
             let n = body
                 .lines()
                 .filter(|l| l.starts_with("DCGM_FI_PROF_"))
                 .count();
-            let _ = writeln!(out, "DCGM_FI_PROF_ metrics served: {n}");
+            writeln!(
+                out,
+                "== dcgm-exporter ==\nDCGM_FI_PROF_ metrics served: {n}"
+            )?;
         }
-        Err(e) => {
-            let _ = writeln!(out, "not reachable: {e}");
-        }
+        Err(e) => writeln!(out, "== dcgm-exporter ==\nnot reachable: {e}")?,
     }
-    out
+    out.flush()
 }
 
-/// Appends `== title ==` and the result (or `(failed: reason)`) to `out`.
-fn section(out: &mut String, title: &str, result: Result<String, String>) {
-    let _ = writeln!(out, "== {title} ==");
-    match result {
-        Ok(text) => {
-            out.push_str(strip_ansi(&text).trim_end());
-            out.push_str("\n\n");
-        }
-        Err(reason) => {
-            let _ = writeln!(out, "(failed: {reason})\n");
-        }
-    }
+/// Writes `== title ==` and the result (or `(failed: reason)`) to `out`, then flushes it.
+fn section(out: &mut dyn Write, title: &str, result: Result<String, String>) -> io::Result<()> {
+    let body = match result {
+        Ok(text) => strip_ansi(&text).trim_end().to_owned(),
+        Err(reason) => format!("(failed: {reason})"),
+    };
+    write!(out, "== {title} ==\n{body}\n\n")?;
+    out.flush()
 }
 
 /// Samples one dmon group. When the group is rejected (one unsupported field
 /// fails the whole call), retries each field alone to show which ones work.
-fn dmon(p: &dyn Probe, ids: &str) -> Result<String, String> {
+///
+/// There is no retry when `engine_up` is false or the group call shows that
+/// dcgmi is missing or hung: each field call would fail the same way.
+fn dmon(p: &dyn Probe, ids: &str, engine_up: bool) -> Result<String, String> {
     let reason = match p.run("dcgmi", &["dmon", "-e", ids, "-c", "3"], DMON) {
         Ok(text) => return Ok(text),
-        // A hung host engine would hang every field call too.
-        Err(reason) if reason.starts_with("timed out") => return Err(reason),
         Err(reason) => reason,
     };
+    if !engine_up || reason == not_found("dcgmi") || reason.starts_with("timed out") {
+        return Err(reason);
+    }
     let mut lines = vec![format!("(group failed: {reason}; trying each field)")];
     for id in ids.split(',') {
         match p.run("dcgmi", &["dmon", "-e", id, "-c", "1"], SHORT) {
@@ -305,8 +375,20 @@ fn system(p: &dyn Probe) -> String {
     format!("os: {os}\nkernel: {kernel}\nglibc: {glibc}")
 }
 
+/// Runs `ldconfig -p` from `PATH`, then from where it usually lives: a non-root
+/// `PATH` on Debian has no sbin directory.
+fn ldconfig_cache(p: &dyn Probe) -> Result<String, String> {
+    for program in LDCONFIG {
+        match p.run(program, &["-p"], SHORT) {
+            Err(reason) if reason == not_found(program) => {}
+            result => return result,
+        }
+    }
+    Err(not_found("ldconfig"))
+}
+
 fn libdcgm(p: &dyn Probe) -> Result<String, String> {
-    let cache = p.run("ldconfig", &["-p"], SHORT)?;
+    let cache = ldconfig_cache(p)?;
     let lines: Vec<&str> = cache
         .lines()
         .filter(|l| l.contains("libdcgm.so"))
@@ -519,7 +601,7 @@ mod tests {
             self.cmds
                 .get(&key)
                 .cloned()
-                .unwrap_or_else(|| Err("not found".into()))
+                .unwrap_or_else(|| Err(not_found(program)))
         }
         fn read(&self, path: &Path) -> io::Result<String> {
             self.files
@@ -578,16 +660,16 @@ mod tests {
 
     #[test]
     fn report_survives_missing_tools() {
-        let r = report(&FakeProbe::empty());
-        // libdcgm, dcgm, gpus, topology, nvlink, profiling groups, gpu processes; the dmon
-        // groups retry field by field instead
-        assert_eq!(r.matches("(failed: not found)").count(), 7);
-        assert_eq!(
-            r.matches("(group failed: not found; trying each field)")
-                .count(),
-            6
-        );
-        assert_eq!(r.matches(": not supported (not found)").count(), 48);
+        let p = FakeProbe::empty();
+        let r = report(&p);
+        // libdcgm; dcgm, profiling groups and the six dmon groups; gpus, topology,
+        // nvlink and gpu processes
+        assert_eq!(r.matches("(failed: ldconfig not found)").count(), 1);
+        assert_eq!(r.matches("(failed: dcgmi not found)").count(), 8);
+        assert_eq!(r.matches("(failed: nvidia-smi not found)").count(), 4);
+        assert_eq!(r.matches(" not found)\n").count(), 13);
+        assert!(!r.contains(": not supported ("));
+        assert!(!p.calls.borrow().iter().any(|c| c.ends_with("-c 1")));
         assert!(r.contains("== system ==\nos: ?\nkernel: ?\nglibc: ?"));
         assert!(r.contains("== infiniband ==\nnone"));
         assert!(r.contains("not reachable"));
@@ -597,6 +679,45 @@ mod tests {
     fn libdcgm_absent_from_cache() {
         let p = FakeProbe::empty().cmd("ldconfig -p", "\tlibc.so.6 => x\n");
         assert!(report(&p).contains("== libdcgm ==\nlibdcgm.so.4 not found\n"));
+    }
+
+    #[test]
+    fn libdcgm_tries_sbin_when_ldconfig_is_not_on_path() {
+        let p = FakeProbe::empty().cmd(
+            "/sbin/ldconfig -p",
+            "\tlibdcgm.so.4 (libc6,x86-64) => /usr/lib/libdcgm.so.4\n",
+        );
+        let r = report(&p);
+        assert!(
+            r.contains("== libdcgm ==\nlibdcgm.so.4 (libc6,x86-64) => /usr/lib/libdcgm.so.4\n")
+        );
+        let calls = p.calls.borrow();
+        let tried: Vec<&String> = calls.iter().filter(|c| c.contains("ldconfig")).collect();
+        assert_eq!(tried, ["ldconfig -p", "/sbin/ldconfig -p"]);
+    }
+
+    #[test]
+    fn libdcgm_tries_every_ldconfig_location() {
+        let p = FakeProbe::empty();
+        let _ = report(&p);
+        let calls = p.calls.borrow();
+        let tried: Vec<&String> = calls.iter().filter(|c| c.contains("ldconfig")).collect();
+        assert_eq!(
+            tried,
+            ["ldconfig -p", "/sbin/ldconfig -p", "/usr/sbin/ldconfig -p"]
+        );
+    }
+
+    #[test]
+    fn libdcgm_reports_a_failing_ldconfig_without_fallback() {
+        let p = FakeProbe::empty().cmd_err("ldconfig -p", "exit 1: boom");
+        assert!(report(&p).contains("== libdcgm ==\n(failed: exit 1: boom)\n"));
+        assert!(
+            !p.calls
+                .borrow()
+                .iter()
+                .any(|c| c.contains("/sbin/ldconfig"))
+        );
     }
 
     #[test]
@@ -666,25 +787,71 @@ mod tests {
         assert!(r.contains("== topology ==\nGPU0\tX\n") && !r.contains('\x1b'));
     }
 
+    const UNSUPPORTED: &str = "exit 250: Error setting watches. Result: -6: Feature not supported";
+
+    /// `dcgmi profile -l` answers, so the host engine is up.
+    fn engine_up() -> FakeProbe {
+        FakeProbe::empty().cmd("dcgmi profile -l", "groups\n")
+    }
+
+    fn field_calls(p: &FakeProbe) -> usize {
+        p.calls
+            .borrow()
+            .iter()
+            .filter(|c| c.ends_with("-c 1"))
+            .count()
+    }
+
     #[test]
     fn failed_dmon_group_retries_each_field() {
-        let p = FakeProbe::empty().cmd(
-            "dcgmi dmon -e 1002 -c 1",
-            "#Entity SMACT\nID\nGPU 0 0.500\n\n",
-        );
+        let group = DMON_GROUPS[0];
+        let p = engine_up()
+            .cmd_err(&format!("dcgmi dmon -e {group} -c 3"), UNSUPPORTED)
+            .cmd_err("dcgmi dmon -e 1001 -c 1", UNSUPPORTED)
+            .cmd(
+                "dcgmi dmon -e 1002 -c 1",
+                "#Entity SMACT\nID\nGPU 0 0.500\n\n",
+            );
         let r = report(&p);
-        assert!(r.contains("== dmon 1001,1002,1003,1004,1005,1006,1007,1008 ==\n(group failed: not found; trying each field)\n1001: not supported (not found)\n1002: GPU 0 0.500\n"));
-        assert!(r.contains("\n1006: not supported (not found)\n"));
+        assert!(r.contains(&format!(
+            "== dmon {group} ==\n(group failed: {UNSUPPORTED}; trying each field)\n1001: not supported ({UNSUPPORTED})\n1002: GPU 0 0.500\n"
+        )));
+        assert!(r.contains("\n1008: not supported (dcgmi not found)\n"));
+        assert_eq!(field_calls(&p), 8);
+    }
+
+    #[test]
+    fn dmon_skips_field_retry_when_dcgmi_is_missing() {
+        let p = engine_up();
+        let r = report(&p);
+        assert_eq!(field_calls(&p), 0);
+        // dcgm (`dcgmi -v`) and the six dmon groups
+        assert_eq!(r.matches("(failed: dcgmi not found)").count(), 7);
+        assert!(!r.contains("trying each field"));
+    }
+
+    #[test]
+    fn dmon_skips_field_retry_when_profile_list_failed() {
+        let lost = "exit 235: Error: unable to establish a connection to the specified host engine";
+        let mut p = FakeProbe::empty().cmd_err("dcgmi profile -l", lost);
+        for g in DMON_GROUPS {
+            p = p.cmd_err(&format!("dcgmi dmon -e {g} -c 3"), lost);
+        }
+        let r = report(&p);
+        assert_eq!(field_calls(&p), 0);
+        // profiling groups and the six dmon groups
+        assert_eq!(r.matches(&format!("(failed: {lost})")).count(), 7);
+        assert!(!r.contains("trying each field"));
     }
 
     #[test]
     fn dmon_group_timeout_skips_field_retry() {
-        let mut p = FakeProbe::empty();
+        let mut p = engine_up();
         for g in DMON_GROUPS {
             p = p.cmd_err(&format!("dcgmi dmon -e {g} -c 3"), "timed out after 20 s");
         }
         let r = report(&p);
-        assert!(!p.calls.borrow().iter().any(|c| c.ends_with("-c 1")));
+        assert_eq!(field_calls(&p), 0);
         assert_eq!(r.matches("(failed: timed out after 20 s)").count(), 6);
         assert!(!r.contains("trying each field"));
     }
@@ -692,7 +859,7 @@ mod tests {
     #[test]
     fn dmon_field_timeout_stops_group() {
         let group = DMON_GROUPS[0];
-        let p = FakeProbe::empty()
+        let p = engine_up()
             .cmd_err(&format!("dcgmi dmon -e {group} -c 3"), "exit 1: boom")
             .cmd_err("dcgmi dmon -e 1001 -c 1", "timed out after 10 s");
         let r = report(&p);
@@ -708,6 +875,67 @@ mod tests {
         assert!(r.contains(
             "1001: not supported (timed out after 10 s)\n(stopping: a field timed out)\n"
         ));
+    }
+
+    /// Collects the text, and at each flush notes the probe calls made so far.
+    struct Recorder<'a> {
+        calls: &'a std::cell::RefCell<Vec<String>>,
+        text: String,
+        flushed: Vec<(usize, String)>,
+    }
+
+    impl Write for Recorder<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.text.push_str(&String::from_utf8_lossy(buf));
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            let made = self.calls.borrow().len();
+            self.flushed.push((made, self.text.clone()));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn report_streams_each_section() {
+        let p = FakeProbe::healthy_node();
+        let mut out = Recorder {
+            calls: &p.calls,
+            text: String::new(),
+            flushed: Vec::new(),
+        };
+        write_report(&p, &mut out).unwrap();
+        // The dcgm section is flushed before the dmon groups are sampled.
+        let (made, _) = out
+            .flushed
+            .iter()
+            .find(|(_, text)| text.contains("== dcgm =="))
+            .unwrap();
+        let calls = p.calls.borrow();
+        assert!(!calls[..*made].iter().any(|c| c.starts_with("dcgmi dmon")));
+        assert!(calls[*made..].iter().any(|c| c.starts_with("dcgmi dmon")));
+        // The header and each of the 16 sections are flushed as they complete.
+        assert_eq!(out.flushed.len(), 17);
+        assert_eq!(out.text, report(&FakeProbe::healthy_node()));
+    }
+
+    struct BrokenPipe;
+
+    impl Write for BrokenPipe {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_report_stops_at_the_first_failed_write() {
+        let p = FakeProbe::healthy_node();
+        assert!(write_report(&p, &mut BrokenPipe).is_err());
+        assert!(p.calls.borrow().is_empty());
+        assert!(BrokenPipe.flush().is_ok());
     }
 
     #[test]
@@ -731,7 +959,7 @@ mod tests {
             System
                 .run("no-such-binary-x", &[], Duration::from_secs(5))
                 .unwrap_err(),
-            "not found"
+            "no-such-binary-x not found"
         );
     }
 
@@ -740,11 +968,40 @@ mod tests {
         let e = System
             .run(
                 "sh",
-                &["-c", "echo boom >&2; exit 3"],
+                &["-c", "echo out; echo boom >&2; exit 3"],
                 Duration::from_secs(5),
             )
             .unwrap_err();
         assert_eq!(e, "exit 3: boom");
+    }
+
+    #[test]
+    fn system_run_reason_falls_back_to_stdout() {
+        // dcgmi and nvidia-smi print their errors on stdout.
+        let e = System
+            .run("sh", &["-c", "echo boom; exit 3"], Duration::from_secs(5))
+            .unwrap_err();
+        assert_eq!(e, "exit 3: boom");
+    }
+
+    #[test]
+    fn system_run_reason_skips_blank_lines() {
+        let e = System
+            .run(
+                "sh",
+                &["-c", "echo >&2; echo; echo '  boom  '; exit 3"],
+                Duration::from_secs(5),
+            )
+            .unwrap_err();
+        assert_eq!(e, "exit 3: boom");
+    }
+
+    #[test]
+    fn system_run_reason_without_output() {
+        let e = System
+            .run("sh", &["-c", "exit 3"], Duration::from_secs(5))
+            .unwrap_err();
+        assert_eq!(e, "exit 3");
     }
 
     #[test]
@@ -753,7 +1010,28 @@ mod tests {
         let e = System
             .run("sleep", &["5"], Duration::from_millis(200))
             .unwrap_err();
-        assert!(e.starts_with("timed out") && t.elapsed() < Duration::from_secs(2));
+        assert_eq!(e, "timed out after 0 s");
+        assert!(t.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn killed_child_that_does_not_exit_is_left_behind() {
+        // A child in uninterruptible sleep ignores SIGKILL; the poll never sees it exit.
+        let t = std::time::Instant::now();
+        let reason = after_kill(Duration::from_secs(20), Duration::from_millis(100), || {
+            Ok(None)
+        });
+        assert_eq!(reason, "timed out after 20 s (process did not exit)");
+        assert!(t.elapsed() >= Duration::from_millis(100));
+        assert!(t.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn killed_child_whose_status_cannot_be_read_is_left_behind() {
+        let reason = after_kill(Duration::from_secs(20), Duration::from_millis(100), || {
+            Err(io::Error::other("no status"))
+        });
+        assert_eq!(reason, "timed out after 20 s (process did not exit)");
     }
 
     fn serve_once(response: &'static str) -> String {

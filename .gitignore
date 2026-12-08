@@ -1,0 +1,5 @@
+.superpowers/
+/target
+.entire/
+.claude/settings.local.json
+docs/

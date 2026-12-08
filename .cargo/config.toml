@@ -3,4 +3,4 @@
 # SPDX-FileCopyrightText: 2026 The smtop authors
 
 [alias]
-xtask = "run --quiet --package xtask --"
+xtask = "run --quiet --locked --package xtask --"

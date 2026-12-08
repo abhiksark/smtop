@@ -15,6 +15,8 @@ use std::process::{Command, ExitCode};
 const MIN_LINES: f64 = 90.0;
 const MIN_BRANCHES: f64 = 80.0;
 const SUMMARY: &str = "target/llvm-cov/summary.json";
+/// The dated nightly that measures branch coverage, pinned so the gate does not drift.
+const NIGHTLY: &str = "nightly-2026-12-08";
 
 /// The checks `ci` runs, in order.
 const CI: [&str; 7] = [
@@ -77,27 +79,47 @@ fn exec(mut cmd: Command) -> Result<(), String> {
     }
 }
 
+/// The two `rustup` calls behind `coverage`: install the pinned nightly (quick
+/// when it is already there), then measure with it.
+fn coverage_steps() -> [Vec<&'static str>; 2] {
+    [
+        vec![
+            "toolchain",
+            "install",
+            NIGHTLY,
+            "--profile",
+            "minimal",
+            "--component",
+            "llvm-tools-preview",
+            "--no-self-update",
+        ],
+        vec![
+            "run",
+            NIGHTLY,
+            "cargo",
+            "llvm-cov",
+            "--workspace",
+            "--exclude",
+            "xtask",
+            "--branch",
+            "--json",
+            "--summary-only",
+            "--output-path",
+            SUMMARY,
+        ],
+    ]
+}
+
 fn coverage() -> Result<(), String> {
     let path = root().join(SUMMARY);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    let mut cmd = Command::new("rustup");
-    cmd.args([
-        "run",
-        "nightly",
-        "cargo",
-        "llvm-cov",
-        "--workspace",
-        "--exclude",
-        "xtask",
-        "--branch",
-        "--json",
-        "--summary-only",
-        "--output-path",
-        SUMMARY,
-    ]);
-    exec(cmd)?;
+    for args in coverage_steps() {
+        let mut cmd = Command::new("rustup");
+        cmd.args(args);
+        exec(cmd)?;
+    }
     let json = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     coverage::check(&json, MIN_LINES, MIN_BRANCHES)
 }
@@ -169,6 +191,29 @@ mod tests {
             cargo_step("doc").unwrap().env,
             [("RUSTDOCFLAGS", "-D warnings")]
         );
+    }
+
+    #[test]
+    fn coverage_installs_then_uses_the_pinned_nightly() {
+        let (date, rest) = NIGHTLY.split_at(8);
+        assert_eq!(date, "nightly-");
+        assert!(rest.len() == 10 && rest.chars().all(|c| c.is_ascii_digit() || c == '-'));
+        let [install, measure] = coverage_steps();
+        assert_eq!(
+            install,
+            [
+                "toolchain",
+                "install",
+                NIGHTLY,
+                "--profile",
+                "minimal",
+                "--component",
+                "llvm-tools-preview",
+                "--no-self-update",
+            ]
+        );
+        assert_eq!(measure[..4], ["run", NIGHTLY, "cargo", "llvm-cov"]);
+        assert!(measure.contains(&"--branch"));
     }
 
     #[test]

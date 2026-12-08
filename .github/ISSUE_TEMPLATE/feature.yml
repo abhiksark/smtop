@@ -1,0 +1,22 @@
+# .github/ISSUE_TEMPLATE/feature.yml
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# SPDX-FileCopyrightText: 2026 The smtop authors
+
+name: Feature request
+description: Propose a change or addition.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do, and what gets in the way?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: What should smtop do?
+    validations:
+      required: true

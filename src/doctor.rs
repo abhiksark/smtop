@@ -205,11 +205,7 @@ pub fn report(p: &dyn Probe) -> String {
     );
     for ids in DMON_GROUPS {
         let title = format!("dmon {ids}");
-        section(
-            &mut out,
-            &title,
-            p.run("dcgmi", &["dmon", "-e", ids, "-c", "3"], DMON),
-        );
+        section(&mut out, &title, Ok(dmon(p, ids)));
     }
     section(&mut out, "infiniband", Ok(infiniband(p)));
     section(&mut out, "gpu processes", gpu_processes(p));
@@ -241,6 +237,28 @@ fn section(out: &mut String, title: &str, result: Result<String, String>) {
             let _ = writeln!(out, "(failed: {reason})\n");
         }
     }
+}
+
+/// Samples one dmon group. When the group is rejected (one unsupported field
+/// fails the whole call), retries each field alone to show which ones work.
+fn dmon(p: &dyn Probe, ids: &str) -> String {
+    let reason = match p.run("dcgmi", &["dmon", "-e", ids, "-c", "3"], DMON) {
+        Ok(text) => return text,
+        Err(reason) => reason,
+    };
+    let mut lines = vec![format!("(group failed: {reason}; trying each field)")];
+    for id in ids.split(',') {
+        lines.push(
+            match p.run("dcgmi", &["dmon", "-e", id, "-c", "1"], SHORT) {
+                Ok(text) => {
+                    let last = text.lines().rev().map(str::trim).find(|l| !l.is_empty());
+                    format!("{id}: {}", last.unwrap_or(""))
+                }
+                Err(reason) => format!("{id}: not supported ({reason})"),
+            },
+        );
+    }
+    lines.join("\n")
 }
 
 /// Removes `ESC [ ... <letter>` sequences, which `nvidia-smi topo` uses to underline its header.
@@ -548,8 +566,15 @@ mod tests {
     #[test]
     fn report_survives_missing_tools() {
         let r = report(&FakeProbe::empty());
-        // libdcgm, dcgm, gpus, topology, nvlink, profiling groups, 6 dmon groups, gpu processes
-        assert_eq!(r.matches("(failed: not found)").count(), 13);
+        // libdcgm, dcgm, gpus, topology, nvlink, profiling groups, gpu processes; the dmon
+        // groups retry field by field instead
+        assert_eq!(r.matches("(failed: not found)").count(), 7);
+        assert_eq!(
+            r.matches("(group failed: not found; trying each field)")
+                .count(),
+            6
+        );
+        assert_eq!(r.matches(": not supported (not found)").count(), 48);
         assert!(r.contains("== system ==\nos: ?\nkernel: ?\nglibc: ?"));
         assert!(r.contains("== infiniband ==\nnone"));
         assert!(r.contains("not reachable"));
@@ -626,6 +651,17 @@ mod tests {
         let p = FakeProbe::empty().cmd("nvidia-smi topo -m", "\x1b[4mGPU0\x1b[0m\tX\n");
         let r = report(&p);
         assert!(r.contains("== topology ==\nGPU0\tX\n") && !r.contains('\x1b'));
+    }
+
+    #[test]
+    fn failed_dmon_group_retries_each_field() {
+        let p = FakeProbe::empty().cmd(
+            "dcgmi dmon -e 1002 -c 1",
+            "#Entity SMACT\nID\nGPU 0 0.500\n\n",
+        );
+        let r = report(&p);
+        assert!(r.contains("== dmon 1001,1002,1003,1004,1005,1006,1007,1008 ==\n(group failed: not found; trying each field)\n1001: not supported (not found)\n1002: GPU 0 0.500\n"));
+        assert!(r.contains("\n1006: not supported (not found)\n"));
     }
 
     #[test]

@@ -31,9 +31,13 @@ smtop is pre-alpha. Only `smtop doctor` works today: it prints a report about th
 
 ## Install
 
-1. Download the archive and its checksum file from the latest release on [GitHub Releases](https://github.com/abhiksark/smtop/releases).
-2. Verify the archive: `sha256sum -c <archive>.sha256`
-3. Unpack it and run `./smtop doctor`.
+Each release on [GitHub Releases](https://github.com/abhiksark/smtop/releases) has an archive named `smtop-<tag>-x86_64-unknown-linux-gnu.tar.gz`, where `<tag>` is the release tag, for example `v0.1.0-alpha.1`.
+
+1. Download the archive and its `.sha256` file from the latest release.
+2. Verify the archive: `sha256sum -c smtop-<tag>-x86_64-unknown-linux-gnu.tar.gz.sha256`
+3. Unpack it: `tar xzf smtop-<tag>-x86_64-unknown-linux-gnu.tar.gz`
+4. Enter its directory: `cd smtop-<tag>-x86_64-unknown-linux-gnu`
+5. Run the node report: `./smtop doctor`
 
 If you run `smtop doctor` to report a problem, check the output before sharing it. The report lists the command lines of GPU processes.
 

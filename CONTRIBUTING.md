@@ -23,17 +23,21 @@ It runs formatting, clippy, tests, documentation, `cargo deny`, the file header 
 - `cargo xtask glibc-check <binary>` checks that a binary needs glibc 2.28 or older.
 - `cargo xtask package <binary> <tag> <out-dir>` builds a release archive and its checksum.
 
-Coverage needs a nightly toolchain with the `llvm-tools-preview` component, plus `cargo install cargo-llvm-cov cargo-deny`.
+`cargo xtask ci` needs:
+
+- `cargo-llvm-cov` 0.9.4 and `cargo-deny`: install them with `cargo install --locked cargo-llvm-cov@0.9.4 cargo-deny`.
+- A pinned nightly toolchain with `llvm-tools-preview`: `cargo xtask coverage` installs it with `rustup`.
 
 ## Code rules
 
 - Every Rust, TOML, Markdown and YAML file, and `.gitignore`, starts with a three-line header: the repository-relative path, `SPDX-License-Identifier: MIT OR Apache-2.0`, and `SPDX-FileCopyrightText: 2026 The smtop authors`, in the file's own comment syntax. `cargo xtask headers` enforces it.
 - Lints are set workspace-wide. Clippy `pedantic` is on, and CI runs clippy with `-D warnings`.
-- `unsafe` code is denied. Only the DCGM binding module may allow it, and every `unsafe` block carries a `// SAFETY:` comment.
+- `unsafe` code is allowed only in `src/source/dcgm/` and, if needed, in `src/source/nvml/`. Every `unsafe` block carries a `// SAFETY:` comment. Everywhere else `unsafe` code is denied.
 - Library code does not call `unwrap()` or `expect()`. Tests may.
 - Tests come first: write the failing test, then the code that passes it.
 - Coverage floors for the `smtop` crate are 90% of lines and 80% of branches. Keep `main.rs` to one line and put system access behind traits that tests can fake.
 - The repository contains no shell scripts. Automation is a `cargo xtask` subcommand.
+- A new dependency needs a reason in its pull request and must pass `cargo deny`. Prefer the standard library and crates already in the dependency tree.
 
 ## Commits
 

@@ -8,20 +8,23 @@ Rules for automated agents working in this repository. They match [CONTRIBUTING.
 
 ## Build and test
 
-- `cargo xtask ci` runs fmt, clippy, test, doc, deny, headers and coverage.
+- `cargo xtask ci` runs fmt, clippy, test, doc, deny, headers and coverage. It needs:
+  - `cargo-llvm-cov` 0.9.4 and `cargo-deny`: install them with `cargo install --locked cargo-llvm-cov@0.9.4 cargo-deny`.
+  - A pinned nightly toolchain with `llvm-tools-preview`: `cargo xtask coverage` installs it with `rustup`.
 - `cargo xtask headers` checks the file headers.
-- `cargo xtask coverage` checks the coverage floors (needs nightly with `llvm-tools-preview`, `cargo-llvm-cov` and `cargo-deny`).
+- `cargo xtask coverage` checks the coverage floors.
 - Run `cargo xtask ci` before reporting a task done.
 
 ## Code rules
 
 - Start every Rust, TOML, Markdown and YAML file, and `.gitignore`, with the three-line header: the repository-relative path, `SPDX-License-Identifier: MIT OR Apache-2.0`, and `SPDX-FileCopyrightText: 2026 The smtop authors`, in the file's comment syntax.
 - Satisfy clippy `pedantic` with `-D warnings`.
-- Do not write `unsafe` code outside the DCGM binding module, and give every `unsafe` block a `// SAFETY:` comment.
+- `unsafe` code is allowed only in `src/source/dcgm/` and, if needed, in `src/source/nvml/`. Every `unsafe` block carries a `// SAFETY:` comment. Everywhere else `unsafe` code is denied.
 - Do not call `unwrap()` or `expect()` in library code.
 - Write the failing test first.
 - Hold the coverage floors: 90% of lines and 80% of branches in the `smtop` crate.
 - Add no shell scripts. Automation is a `cargo xtask` subcommand.
+- A new dependency needs a reason in its pull request and must pass `cargo deny`. Prefer the standard library and crates already in the dependency tree.
 
 ## Commits
 

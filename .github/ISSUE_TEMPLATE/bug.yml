@@ -18,11 +18,11 @@ body:
     attributes:
       label: smtop doctor output
       description: >-
-        Paste the output of `smtop doctor`. Remove anything private first:
-        the report lists the command lines of GPU processes.
+        Paste the output of `smtop doctor` if you can. Remove anything
+        private first: the report lists the command lines of GPU processes.
       render: text
     validations:
-      required: true
+      required: false
   - type: textarea
     id: happened
     attributes:

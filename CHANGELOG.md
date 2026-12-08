@@ -10,7 +10,12 @@ The format is based on [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+## [0.1.0-alpha.1] - 2026-12-09
+
 ### Added
 
 - The repository foundation: build tooling, continuous integration, license, contribution and security documents.
-- `smtop doctor`, which prints a report about the node for the developers.
+- `smtop doctor`, which prints a node report to attach to bug reports.
+
+[Unreleased]: https://github.com/abhiksark/smtop/compare/v0.1.0-alpha.1...HEAD
+[0.1.0-alpha.1]: https://github.com/abhiksark/smtop/releases/tag/v0.1.0-alpha.1

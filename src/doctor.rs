@@ -48,7 +48,8 @@ pub trait Probe {
     fn http_get(&self, addr: &str, path: &str, timeout: Duration) -> Result<String, String>;
 }
 
-/// The `dcgmi dmon` field groups the report samples (field IDs from spec 7.1).
+/// The `dcgmi dmon` field groups the report samples (DCGM 4.5.2 field IDs, as
+/// `dcgmi dmon -l` lists them).
 pub const DMON_GROUPS: [&str; 6] = [
     "1001,1002,1003,1004,1005,1006,1007,1008",
     "1009,1010,1011,1012,1013,1014,1015,1016",

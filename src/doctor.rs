@@ -10,7 +10,7 @@ use std::time::Duration;
 
 /// Access to the node, so the report can be tested without one.
 pub trait Probe {
-    /// Ok(stdout) or Err(reason): "not found", "exit <code>: <stderr first line>", or "timed out after <n> s".
+    /// Ok(stdout) or Err(reason): `not found`, `exit <code>: <stderr first line>`, or `timed out after <n> s`.
     ///
     /// # Errors
     ///

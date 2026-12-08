@@ -147,6 +147,19 @@ mod tests {
         assert!(doctor::Probe::http_get(&p, "a", "/", d).is_err());
     }
     #[test]
+    fn test_fakes_answer_errors() {
+        let (p, d) = (NullProbe, Duration::from_secs(1));
+        assert!(doctor::Probe::run(&p, "x", &[], d).is_err());
+        assert!(doctor::Probe::read(&p, Path::new("/")).is_err());
+        assert!(doctor::Probe::list(&p, Path::new("/")).is_err());
+        assert!(doctor::Probe::http_get(&p, "a", "/", d).is_err());
+        assert!(BrokenPipe.flush().is_ok());
+    }
+    #[test]
+    fn run_reports_usage_errors() {
+        assert_eq!(run(["smtop", "--bogus"]), 2);
+    }
+    #[test]
     fn version_exits_0() {
         assert_eq!(
             run_with(["smtop", "--version"], &NullProbe, &mut Vec::new()),

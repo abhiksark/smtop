@@ -4,10 +4,176 @@
 
 //! Repository tasks, run as `cargo xtask <command>`.
 
-use std::process::ExitCode;
+mod coverage;
+mod glibc;
+mod headers;
+mod package;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+const MIN_LINES: f64 = 90.0;
+const MIN_BRANCHES: f64 = 80.0;
+const SUMMARY: &str = "target/llvm-cov/summary.json";
+
+/// The checks `ci` runs, in order.
+const CI: [&str; 7] = [
+    "fmt", "clippy", "test", "doc", "deny", "headers", "coverage",
+];
+
+const USAGE: &str = "usage: cargo xtask <fmt|clippy|test|doc|deny|headers|coverage|ci|\
+glibc-check <binary>|package <binary> <tag> <out-dir>>";
+
+/// A cargo invocation: arguments plus extra environment.
+struct Cargo {
+    args: &'static [&'static str],
+    env: &'static [(&'static str, &'static str)],
+}
+
+/// Returns the cargo command behind a simple check, if `name` is one.
+fn cargo_step(name: &str) -> Option<Cargo> {
+    let (args, env): (&'static [&'static str], &'static [(&str, &str)]) = match name {
+        "fmt" => (&["fmt", "--all", "--check"], &[]),
+        "clippy" => (
+            &[
+                "clippy",
+                "--workspace",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ],
+            &[],
+        ),
+        "test" => (&["test", "--workspace", "--locked"], &[]),
+        "doc" => (
+            &["doc", "--workspace", "--no-deps"],
+            &[("RUSTDOCFLAGS", "-D warnings")],
+        ),
+        "deny" => (&["deny", "check"], &[]),
+        _ => return None,
+    };
+    Some(Cargo { args, env })
+}
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+}
+
+fn exec(mut cmd: Command) -> Result<(), String> {
+    let status = cmd
+        .current_dir(root())
+        .status()
+        .map_err(|e| format!("cannot start {}: {e}", cmd.get_program().display()))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} failed with {status}",
+            cmd.get_program().display()
+        ))
+    }
+}
+
+fn coverage() -> Result<(), String> {
+    let path = root().join(SUMMARY);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let mut cmd = Command::new("rustup");
+    cmd.args([
+        "run",
+        "nightly",
+        "cargo",
+        "llvm-cov",
+        "--workspace",
+        "--exclude",
+        "xtask",
+        "--branch",
+        "--json",
+        "--summary-only",
+        "--output-path",
+        SUMMARY,
+    ]);
+    exec(cmd)?;
+    let json = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    coverage::check(&json, MIN_LINES, MIN_BRANCHES)
+}
+
+fn run_one(name: &str, rest: &[String]) -> Result<(), String> {
+    if let Some(step) = cargo_step(name) {
+        let mut cmd = Command::new("cargo");
+        cmd.args(step.args).envs(step.env.iter().copied());
+        return exec(cmd);
+    }
+    match (name, rest) {
+        ("headers", []) => headers::run(&root()),
+        ("coverage", []) => coverage(),
+        ("ci", []) => {
+            for step in CI {
+                eprintln!("xtask ci: {step}");
+                run_one(step, &[]).map_err(|e| format!("{step}: {e}"))?;
+            }
+            Ok(())
+        }
+        ("glibc-check", [binary]) => glibc::run(Path::new(binary)),
+        ("package", [binary, tag, out_dir]) => {
+            let epoch = std::env::var("SOURCE_DATE_EPOCH").ok();
+            package::run(
+                Path::new(binary),
+                tag,
+                Path::new(out_dir),
+                epoch.as_deref(),
+                &root(),
+            )
+            .map(|_| ())
+        }
+        _ => Err(format!("unknown command or arguments: {name}\n{USAGE}")),
+    }
+}
 
 fn main() -> ExitCode {
-    let name = std::env::args().nth(1).unwrap_or_default();
-    eprintln!("xtask: unknown command {name}");
-    ExitCode::FAILURE
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some((name, rest)) = args.split_first() else {
+        eprintln!("{USAGE}");
+        return ExitCode::FAILURE;
+    };
+    match run_one(name, rest) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("xtask: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_ci_step_is_known() {
+        for step in CI {
+            assert!(
+                cargo_step(step).is_some() || ["headers", "coverage"].contains(&step),
+                "{step}"
+            );
+        }
+    }
+
+    #[test]
+    fn doc_denies_warnings() {
+        assert_eq!(
+            cargo_step("doc").unwrap().env,
+            [("RUSTDOCFLAGS", "-D warnings")]
+        );
+    }
+
+    #[test]
+    fn unknown_command_is_an_error() {
+        assert!(run_one("bogus", &[]).is_err());
+        assert!(run_one("package", &[]).is_err());
+    }
 }

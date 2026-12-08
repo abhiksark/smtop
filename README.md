@@ -4,20 +4,20 @@
 
 # smtop
 
-A terminal monitor for NVIDIA datacenter GPUs (A100, H100, B200) that shows how much of each chip is doing work, not only whether it is busy.
+A terminal monitor for NVIDIA datacenter GPUs (A100, H100, B200) that will show how much of each chip is doing work, not only whether it is busy.
 
 ## Why smtop
 
 The "GPU utilization" figure reported by `nvidia-smi` and `nvtop` says only that a kernel was running during the sample period. It does not say how much of the GPU did useful work, so a node can report 100% utilization while most of its streaming multiprocessors sit idle.
 
-smtop reads the profiling counters exposed by NVIDIA DCGM, together with NVML:
+smtop is built to read the profiling counters exposed by NVIDIA DCGM, together with NVML:
 
 - SM active and SM occupancy
 - tensor-core activity
 - DRAM bandwidth
 - PCIe and NVLink traffic
 
-It shows them per GPU, per MIG slice and per process in a btop-style terminal interface. An engineer on a training or inference node can see at a glance whether the GPUs are doing real work. A `--demo` mode runs the interface without a GPU.
+It will show them per GPU, per MIG slice and per process in a btop-style terminal interface, so an engineer on a training or inference node can see at a glance whether the GPUs are doing real work. A planned `--demo` mode will run the interface without a GPU.
 
 ## Status
 

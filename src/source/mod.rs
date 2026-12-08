@@ -15,12 +15,20 @@ use crate::snapshot::Snapshot;
 pub trait Source: Send {
     /// One sample; called once per tick on the sampler thread.
     ///
+    /// Losing the host engine after startup is not an error: `sample` keeps
+    /// returning `Ok` with `dcgm` set to
+    /// [`Reconnecting`](crate::snapshot::DcgmStatus::Reconnecting) and the
+    /// `DCGM`-backed readings [`Blank`](crate::snapshot::Reading::Blank). `NVML`
+    /// and host data keep flowing, so history shows a gap.
+    ///
     /// # Errors
     ///
-    /// Returns a [`SourceError`] when the sample cannot be taken.
+    /// Returns a [`SourceError`] when the sample cannot be taken. It does not
+    /// return [`SourceError::HostEngineLost`] after startup.
     fn sample(&mut self) -> Result<Snapshot, SourceError>;
 
-    /// `p` key: stop (`false`) or restart (`true`) the profiling watches (spec 13).
+    /// `p` key: stop the profiling watches (`false`), releasing the counters to
+    /// other profilers such as Nsight Compute, or restart them (`true`).
     ///
     /// # Errors
     ///
@@ -38,6 +46,10 @@ pub enum SourceError {
     #[error("Cannot reach the DCGM host engine. Start it with: sudo systemctl start nvidia-dcgm")]
     HostEngineUnreachable,
     /// The host engine went away while running.
+    ///
+    /// Returned by [`Source::set_profiling`] and used inside the `DCGM` source.
+    /// [`Source::sample`] does not return it after startup: it reports
+    /// [`Reconnecting`](crate::snapshot::DcgmStatus::Reconnecting) instead.
     #[error("lost the DCGM host engine")]
     HostEngineLost,
     /// Any other failure, with its message.

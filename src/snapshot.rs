@@ -29,7 +29,7 @@ impl<T> Reading<T> {
     }
 }
 
-/// Clock event reason bits (nvml.h), spec 7.1.
+/// Clock event reason bits, from `nvml.h`.
 pub mod reasons {
     /// Software power cap is limiting clocks.
     pub const SW_POWER_CAP: u64 = 0x4;
@@ -51,11 +51,13 @@ pub enum DcgmStatus {
     Demo,
     /// Connected and profiling.
     Connected,
-    /// Connected, profiling watches paused by the user.
+    /// Connected, but profiling values are unavailable: another profiler (for
+    /// example Nsight Compute) holds the counters, someone ran
+    /// `dcgmi profile --pause`, or the GPU lacks support.
     ProfilingPaused,
-    /// Connected, profiling released because another tool took the counters.
+    /// Connected, profiling counters released by the user with the `p` key.
     ProfilingReleased,
-    /// Lost the host engine and trying to reconnect.
+    /// The host engine was lost while running; the source keeps retrying every 2 s.
     Reconnecting,
 }
 
@@ -210,7 +212,7 @@ pub struct Health {
     pub pcie_replays: Reading<u64>,
 }
 
-/// Static capacity from `NVML`; `None` when `NVML` can't see the GPU (spec 7.2).
+/// Static capacity from `NVML`; `None` when `NVML` can't see the GPU.
 ///
 /// The model fills gaps from a same-model GPU.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

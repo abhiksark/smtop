@@ -29,7 +29,9 @@ pub fn check(summary_json: &str, min_lines: f64, min_branches: f64) -> Result<()
         let percent = branches["percent"]
             .as_f64()
             .ok_or("coverage JSON has no data[0].totals.branches.percent")?;
-        let count = branches["count"].as_u64().unwrap_or(0);
+        let count = branches["count"]
+            .as_u64()
+            .ok_or("coverage JSON has no data[0].totals.branches.count")?;
         if count > 0 && percent < min_branches {
             failures.push(format!(
                 "branches {percent:.2}% is below the {min_branches}% floor"
@@ -81,6 +83,17 @@ mod tests {
     #[test]
     fn lines_only_ignores_branches() {
         assert!(check(&json(95.0, 0.0, 10), 90.0, 0.0).is_ok());
+    }
+    #[test]
+    fn missing_branch_count_is_an_error() {
+        let no_count =
+            r#"{"data":[{"totals":{"lines":{"percent":95.0},"branches":{"percent":0.0}}}]}"#;
+        assert!(
+            check(no_count, 90.0, 80.0)
+                .unwrap_err()
+                .contains("branches.count")
+        );
+        assert!(check(no_count, 90.0, 0.0).is_ok());
     }
     #[test]
     fn rejects_bad_json() {

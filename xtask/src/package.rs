@@ -27,6 +27,36 @@ pub fn parse_epoch(value: Option<&str>) -> Result<u64, String> {
         .map_err(|_| format!("SOURCE_DATE_EPOCH is not a number: {v:?}"))
 }
 
+/// The `version` of the `[package]` table in the text of a `Cargo.toml`.
+#[must_use]
+pub fn package_version(manifest: &str) -> Option<&str> {
+    let mut in_package = false;
+    for line in manifest.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_package = line == "[package]";
+        } else if in_package && let Some(rest) = line.strip_prefix("version") {
+            let value = rest.trim_start().strip_prefix('=')?.trim_start();
+            return value.strip_prefix('"')?.split('"').next();
+        }
+    }
+    None
+}
+
+/// Checks that `tag` is `v` followed by the package `version`.
+///
+/// # Errors
+///
+/// Returns a message naming the tag that was expected.
+pub fn check_tag(tag: &str, version: &str) -> Result<(), String> {
+    if tag.strip_prefix('v') == Some(version) {
+        Ok(())
+    } else {
+        Err(format!(
+            "cannot package: tag {tag} does not match the smtop version {version} (expected v{version})"
+        ))
+    }
+}
+
 fn file_name(path: &Path) -> Result<String, String> {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -35,6 +65,7 @@ fn file_name(path: &Path) -> Result<String, String> {
 
 /// Writes `smtop-<tag>-x86_64-unknown-linux-gnu.tar.gz` and its `.sha256` into `out_dir`.
 ///
+/// The files sit in a directory named like the archive, without `.tar.gz`.
 /// Entries are sorted by name with fixed owner and `mtime`, so the same inputs always
 /// give the same bytes. `binary` is stored with mode 0755 and `extra` files with 0644.
 ///
@@ -55,21 +86,37 @@ pub fn build(
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
-    let archive_name = format!("smtop-{tag}-{TARGET}.tar.gz");
+    let dir = format!("smtop-{tag}-{TARGET}");
+    let archive_name = format!("{dir}.tar.gz");
     let archive = out_dir.join(&archive_name);
 
-    let mut tarball = tar::Builder::new(Vec::new());
-    for (name, path, mode) in entries {
-        let data = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let header = |size: usize, mode: u32, kind: tar::EntryType| {
         let mut header = tar::Header::new_gnu();
-        header.set_size(data.len() as u64);
+        header.set_size(size as u64);
         header.set_mode(mode);
         header.set_mtime(mtime);
         header.set_uid(0);
         header.set_gid(0);
-        header.set_entry_type(tar::EntryType::Regular);
+        header.set_entry_type(kind);
+        header
+    };
+    let mut tarball = tar::Builder::new(Vec::new());
+    tarball
+        .append_data(
+            &mut header(0, 0o755, tar::EntryType::Directory),
+            format!("{dir}/"),
+            std::io::empty(),
+        )
+        .map_err(|e| format!("{dir}: {e}"))?;
+    for (name, path, mode) in entries {
+        let data = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let name = format!("{dir}/{name}");
         tarball
-            .append_data(&mut header, &name, data.as_slice())
+            .append_data(
+                &mut header(data.len(), mode, tar::EntryType::Regular),
+                &name,
+                data.as_slice(),
+            )
             .map_err(|e| format!("{name}: {e}"))?;
     }
     let tar_bytes = tarball.into_inner().map_err(|e| e.to_string())?;
@@ -95,9 +142,12 @@ pub fn build(
 
 /// Packages `binary` with the licence files and README found in `root`.
 ///
+/// `tag` must be `v` followed by the package version in `root/Cargo.toml`.
+///
 /// # Errors
 ///
-/// Returns an error if `epoch` is unusable, a bundled file is missing, or [`build`] fails.
+/// Returns an error if `epoch` is unusable, `tag` does not match the version, a
+/// bundled file is missing, or [`build`] fails.
 pub fn run(
     binary: &Path,
     tag: &str,
@@ -106,6 +156,12 @@ pub fn run(
     root: &Path,
 ) -> Result<PathBuf, String> {
     let mtime = parse_epoch(epoch)?;
+    let manifest_path = root.join("Cargo.toml");
+    let manifest = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+    let version = package_version(&manifest)
+        .ok_or_else(|| format!("{} has no [package] version", manifest_path.display()))?;
+    check_tag(tag, version)?;
     let extras: Vec<PathBuf> = EXTRAS.iter().map(|n| root.join(n)).collect();
     if let Some(missing) = extras.iter().find(|p| !p.is_file()) {
         return Err(format!("cannot package: {} is missing", missing.display()));
@@ -180,8 +236,27 @@ mod tests {
         assert_eq!(
             seen,
             vec![
-                ("LICENSE-MIT".to_owned(), 0o644, 42, 0, 0),
-                ("smtop".to_owned(), 0o755, 42, 0, 0),
+                (
+                    "smtop-v1-x86_64-unknown-linux-gnu/".to_owned(),
+                    0o755,
+                    42,
+                    0,
+                    0
+                ),
+                (
+                    "smtop-v1-x86_64-unknown-linux-gnu/LICENSE-MIT".to_owned(),
+                    0o644,
+                    42,
+                    0,
+                    0
+                ),
+                (
+                    "smtop-v1-x86_64-unknown-linux-gnu/smtop".to_owned(),
+                    0o755,
+                    42,
+                    0,
+                    0
+                ),
             ]
         );
     }
@@ -200,12 +275,66 @@ mod tests {
         assert!(parse_epoch(Some("abc")).is_err());
     }
 
+    /// Writes a root `Cargo.toml` whose package has `version`.
+    fn manifest(root: &Path, version: &str) {
+        let text = format!(
+            "[workspace]\nmembers = [\".\"]\n\n[package]\nname = \"smtop\"\nversion = \"{version}\"\n\n[dependencies]\nclap = {{ version = \"4\" }}\n"
+        );
+        fs::write(root.join("Cargo.toml"), text).unwrap();
+    }
+
+    #[test]
+    fn package_version_reads_the_package_table() {
+        let text = "[workspace]\nversion = \"9\"\n\n[package]\nname = \"smtop\"\nversion = \"0.1.0-alpha.1\" # x\n\n[dependencies]\nversion = \"8\"\n";
+        assert_eq!(package_version(text), Some("0.1.0-alpha.1"));
+        assert_eq!(package_version("[package]\nname = \"smtop\"\n"), None);
+        assert_eq!(
+            package_version("[package]\nversion.workspace = true\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn tag_must_be_v_and_the_version() {
+        assert!(check_tag("v0.1.0-alpha.1", "0.1.0-alpha.1").is_ok());
+        let err = check_tag("v0.1.0", "0.1.0-alpha.1").unwrap_err();
+        assert!(err.contains("v0.1.0-alpha.1"), "{err}");
+        assert!(check_tag("0.1.0-alpha.1", "0.1.0-alpha.1").is_err());
+    }
+
+    #[test]
+    fn run_rejects_a_tag_that_does_not_match_the_version() {
+        let src = temp("run-tag");
+        let (bin, _) = inputs(&src);
+        manifest(&src, "1.0.0");
+        for f in ["LICENSE-MIT", "LICENSE-APACHE", "README.md"] {
+            fs::write(src.join(f), f).unwrap();
+        }
+        let out = temp("run-tag-out");
+        let err = run(&bin, "v1.0.1", &out, Some("1"), &src).unwrap_err();
+        assert!(err.contains("expected v1.0.0"), "{err}");
+        assert!(
+            !out.join("smtop-v1.0.1-x86_64-unknown-linux-gnu.tar.gz")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn run_requires_a_manifest() {
+        let src = temp("run-nomanifest");
+        let (bin, _) = inputs(&src);
+        let out = temp("run-nomanifest-out");
+        let err = run(&bin, "v1.0.0", &out, Some("1"), &src).unwrap_err();
+        assert!(err.contains("Cargo.toml"), "{err}");
+    }
+
     #[test]
     fn run_requires_extras() {
         let src = temp("run");
         let (bin, _) = inputs(&src);
+        manifest(&src, "1.0.0");
         let out = temp("run-out");
-        let err = run(&bin, "v1", &out, Some("1"), &src).unwrap_err();
+        let err = run(&bin, "v1.0.0", &out, Some("1"), &src).unwrap_err();
         assert!(err.contains("LICENSE-APACHE") || err.contains("README.md"));
     }
 
@@ -213,11 +342,15 @@ mod tests {
     fn run_packages_with_extras() {
         let src = temp("run2");
         let (bin, _) = inputs(&src);
+        manifest(&src, "1.0.0");
         for f in ["LICENSE-MIT", "LICENSE-APACHE", "README.md"] {
             fs::write(src.join(f), f).unwrap();
         }
         let out = temp("run2-out");
-        let p = run(&bin, "v1", &out, Some("1"), &src).unwrap();
-        assert!(p.exists());
+        let p = run(&bin, "v1.0.0", &out, Some("1"), &src).unwrap();
+        assert_eq!(
+            p.file_name().unwrap(),
+            "smtop-v1.0.0-x86_64-unknown-linux-gnu.tar.gz"
+        );
     }
 }

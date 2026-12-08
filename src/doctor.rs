@@ -205,7 +205,7 @@ pub fn report(p: &dyn Probe) -> String {
     );
     for ids in DMON_GROUPS {
         let title = format!("dmon {ids}");
-        section(&mut out, &title, Ok(dmon(p, ids)));
+        section(&mut out, &title, dmon(p, ids));
     }
     section(&mut out, "infiniband", Ok(infiniband(p)));
     section(&mut out, "gpu processes", gpu_processes(p));
@@ -241,24 +241,30 @@ fn section(out: &mut String, title: &str, result: Result<String, String>) {
 
 /// Samples one dmon group. When the group is rejected (one unsupported field
 /// fails the whole call), retries each field alone to show which ones work.
-fn dmon(p: &dyn Probe, ids: &str) -> String {
+fn dmon(p: &dyn Probe, ids: &str) -> Result<String, String> {
     let reason = match p.run("dcgmi", &["dmon", "-e", ids, "-c", "3"], DMON) {
-        Ok(text) => return text,
+        Ok(text) => return Ok(text),
+        // A hung host engine would hang every field call too.
+        Err(reason) if reason.starts_with("timed out") => return Err(reason),
         Err(reason) => reason,
     };
     let mut lines = vec![format!("(group failed: {reason}; trying each field)")];
     for id in ids.split(',') {
-        lines.push(
-            match p.run("dcgmi", &["dmon", "-e", id, "-c", "1"], SHORT) {
-                Ok(text) => {
-                    let last = text.lines().rev().map(str::trim).find(|l| !l.is_empty());
-                    format!("{id}: {}", last.unwrap_or(""))
+        match p.run("dcgmi", &["dmon", "-e", id, "-c", "1"], SHORT) {
+            Ok(text) => {
+                let last = text.lines().rev().map(str::trim).find(|l| !l.is_empty());
+                lines.push(format!("{id}: {}", last.unwrap_or("")));
+            }
+            Err(reason) => {
+                lines.push(format!("{id}: not supported ({reason})"));
+                if reason.starts_with("timed out") {
+                    lines.push("(stopping: a field timed out)".to_owned());
+                    break;
                 }
-                Err(reason) => format!("{id}: not supported ({reason})"),
-            },
-        );
+            }
+        }
     }
-    lines.join("\n")
+    Ok(lines.join("\n"))
 }
 
 /// Removes `ESC [ ... <letter>` sequences, which `nvidia-smi topo` uses to underline its header.
@@ -416,6 +422,7 @@ mod tests {
         files: HashMap<PathBuf, String>,
         dirs: HashMap<PathBuf, Vec<String>>,
         http: HashMap<String, Result<String, String>>,
+        calls: std::cell::RefCell<Vec<String>>,
     }
 
     const GPU_QUERY: &str =
@@ -428,6 +435,11 @@ mod tests {
 
         fn cmd(mut self, key: &str, out: &str) -> Self {
             self.cmds.insert(key.into(), Ok(out.into()));
+            self
+        }
+
+        fn cmd_err(mut self, key: &str, reason: &str) -> Self {
+            self.cmds.insert(key.into(), Err(reason.into()));
             self
         }
 
@@ -503,6 +515,7 @@ mod tests {
                 .chain(args.iter().copied())
                 .collect::<Vec<_>>()
                 .join(" ");
+            self.calls.borrow_mut().push(key.clone());
             self.cmds
                 .get(&key)
                 .cloned()
@@ -662,6 +675,39 @@ mod tests {
         let r = report(&p);
         assert!(r.contains("== dmon 1001,1002,1003,1004,1005,1006,1007,1008 ==\n(group failed: not found; trying each field)\n1001: not supported (not found)\n1002: GPU 0 0.500\n"));
         assert!(r.contains("\n1006: not supported (not found)\n"));
+    }
+
+    #[test]
+    fn dmon_group_timeout_skips_field_retry() {
+        let mut p = FakeProbe::empty();
+        for g in DMON_GROUPS {
+            p = p.cmd_err(&format!("dcgmi dmon -e {g} -c 3"), "timed out after 20 s");
+        }
+        let r = report(&p);
+        assert!(!p.calls.borrow().iter().any(|c| c.ends_with("-c 1")));
+        assert_eq!(r.matches("(failed: timed out after 20 s)").count(), 6);
+        assert!(!r.contains("trying each field"));
+    }
+
+    #[test]
+    fn dmon_field_timeout_stops_group() {
+        let group = DMON_GROUPS[0];
+        let p = FakeProbe::empty()
+            .cmd_err(&format!("dcgmi dmon -e {group} -c 3"), "exit 1: boom")
+            .cmd_err("dcgmi dmon -e 1001 -c 1", "timed out after 10 s");
+        let r = report(&p);
+        let singles = |id: &str| {
+            p.calls
+                .borrow()
+                .iter()
+                .filter(|c| c.starts_with(&format!("dcgmi dmon -e {id} -c 1")))
+                .count()
+        };
+        assert_eq!(singles("1001"), 1);
+        assert_eq!(singles("1002"), 0);
+        assert!(r.contains(
+            "1001: not supported (timed out after 10 s)\n(stopping: a field timed out)\n"
+        ));
     }
 
     #[test]

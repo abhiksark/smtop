@@ -1,0 +1,618 @@
+// src/model/hints.rs
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: 2026 The smtop authors
+
+//! 10-sample medians, ordered hint rules, and `?` (`Why`) evidence reports.
+
+use crate::model::ring::{Ring, median_f32};
+use crate::snapshot::{DcgmStatus, reasons};
+
+/// Number of recent ticks used for hint medians and power-cap majority checks.
+pub const MEDIAN_WINDOW: usize = 10;
+
+/// Visual emphasis tone for a [`Hint`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HintTone {
+    /// Healthy utilization (`compute ✓`).
+    Ok,
+    /// Potential bottleneck or attention state.
+    Warn,
+    /// Neutral or informational state.
+    #[default]
+    Dim,
+}
+
+/// Classification produced by the ordered hint engine.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HintKind {
+    /// Clocks are throttled by the software power limit.
+    PowerCap,
+    /// `GPU` is idle while holding a process (or processes are hidden).
+    Idle,
+    /// `GPU` is idle with no compute processes attached.
+    Free,
+    /// Tensor pipes are well utilized (`> 60%`).
+    ComputeOk,
+    /// `HBM` interface is busy (`> 55%`) without high tensor utilization.
+    HbmBound,
+    /// `NVLink` utilization is high (`> 60%`) while `SM` active is low (`< 50%`).
+    CommBound,
+    /// `SM` active is high (`> 50%`) while warp occupancy is low (`< 15%`).
+    LowOccupancy,
+    /// No single bottleneck dominates.
+    #[default]
+    Mixed,
+    /// Profiling counters are paused, released, or unavailable.
+    NoCounters,
+}
+
+impl HintKind {
+    /// Short display text shown in the `Hint` column.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PowerCap => "power cap",
+            Self::Idle => "idle",
+            Self::Free => "free",
+            Self::ComputeOk => "compute \u{2713}",
+            Self::HbmBound => "HBM-bound",
+            Self::CommBound => "comm-bound",
+            Self::LowOccupancy => "low occupancy",
+            Self::Mixed => "mixed",
+            Self::NoCounters => "no counters",
+        }
+    }
+
+    /// Emphasis tone associated with this hint kind.
+    #[must_use]
+    pub const fn tone(self) -> HintTone {
+        match self {
+            Self::ComputeOk => HintTone::Ok,
+            Self::PowerCap | Self::Idle | Self::HbmBound | Self::CommBound | Self::LowOccupancy => {
+                HintTone::Warn
+            }
+            Self::Free | Self::Mixed | Self::NoCounters => HintTone::Dim,
+        }
+    }
+}
+
+/// Matched hint for one `GPU`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hint {
+    /// Hint classification.
+    pub kind: HintKind,
+    /// Short display string.
+    pub label: &'static str,
+    /// Display tone.
+    pub tone: HintTone,
+    /// Plain-language clause explaining the match (without `"Because "` prefix).
+    pub reason: &'static str,
+}
+
+impl Default for Hint {
+    fn default() -> Self {
+        Self::new(HintKind::NoCounters, "profiling counters are unavailable")
+    }
+}
+
+impl Hint {
+    /// Constructs a [`Hint`] from a [`HintKind`] and plain-language reason clause.
+    #[must_use]
+    pub const fn new(kind: HintKind, reason: &'static str) -> Self {
+        Self {
+            kind,
+            label: kind.label(),
+            tone: kind.tone(),
+            reason,
+        }
+    }
+}
+
+/// 10-sample medians and power-cap majority flag for one `GPU`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HintMedians {
+    /// Median `SM` active ratio over available samples in the last 10 ticks.
+    pub sm_active: Option<f32>,
+    /// Median `SM` occupancy ratio over available samples in the last 10 ticks.
+    pub sm_occupancy: Option<f32>,
+    /// Median tensor pipe active ratio over available samples in the last 10 ticks.
+    pub tensor_active: Option<f32>,
+    /// Median `DRAM` (`HBM`) active ratio over available samples in the last 10 ticks.
+    pub dram_active: Option<f32>,
+    /// Median `NVLink` utilization (`max(tx, rx) / capacity`) in the last 10 ticks.
+    pub nvlink_util: Option<f32>,
+    /// Median coarse `GPU` utilization (`DCGM` field 203) in the last 10 ticks.
+    pub gpu_util: Option<f32>,
+    /// Whether `SW_POWER_CAP` was set in strictly more than half of non-blank samples.
+    pub power_cap_flag: bool,
+    /// Count of non-blank samples with `SW_POWER_CAP` set in the last 10 ticks.
+    pub power_cap_hits: usize,
+    /// Count of non-blank `event_reasons` samples in the last 10 ticks.
+    pub power_cap_samples: usize,
+}
+
+/// Numbers and process visibility backing a [`WhyReport`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HintEvidence {
+    /// 10-sample medians and power-cap flag.
+    pub medians: HintMedians,
+    /// Current `SM` clock in MHz.
+    pub sm_clock_mhz: Option<u32>,
+    /// Maximum `SM` clock in MHz.
+    pub sm_max_clock_mhz: Option<u32>,
+    /// Current power draw in watts.
+    pub power_w: Option<f32>,
+    /// Enforced power limit in watts.
+    pub power_limit_w: Option<f32>,
+    /// Whether at least one compute process is listed on this `GPU`.
+    pub has_compute_process: bool,
+    /// Whether `NVML` process listing is visible for this `GPU`.
+    pub processes_visible: bool,
+}
+
+/// One row in the ordered rule list displayed by the `?` (`Why`) view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HintRuleEntry {
+    /// Rule hint kind.
+    pub kind: HintKind,
+    /// Short hint text.
+    pub label: &'static str,
+    /// Tone when matched.
+    pub tone: HintTone,
+    /// Plain-language condition description.
+    pub description: &'static str,
+    /// True for the single winning rule (first match wins).
+    pub matched: bool,
+}
+
+/// Complete explanation for the `?` (`Why`) view on a selected `GPU`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WhyReport {
+    /// `DCGM` `GPU` index.
+    pub gpu_index: u32,
+    /// Winning hint.
+    pub hint: Hint,
+    /// Full `"Because <reason>."` sentence.
+    pub because: String,
+    /// Whether `DCGM` profiling counters were used (`false` in fallback mode).
+    pub profiling_available: bool,
+    /// Underlying medians, clocks, power, and process visibility.
+    pub evidence: HintEvidence,
+    /// Ordered rule table evaluated top-to-bottom, with `matched` set on the winner.
+    pub rules: Vec<HintRuleEntry>,
+}
+
+/// Evaluates `SW_POWER_CAP` (`0x4`) strict-majority (`hits * 2 > total`) over non-blank samples.
+#[must_use]
+pub fn power_cap_majority<I>(event_reasons: I) -> (bool, usize, usize)
+where
+    I: IntoIterator<Item = u64>,
+{
+    let mut hits = 0usize;
+    let mut total = 0usize;
+    for mask in event_reasons {
+        total += 1;
+        if (mask & reasons::SW_POWER_CAP) != 0 {
+            hits += 1;
+        }
+    }
+    (hits * 2 > total, hits, total)
+}
+
+/// Computes 10-sample medians from recent per-`GPU` history rings.
+#[must_use]
+pub fn compute_medians(
+    sm_active: &Ring<Option<f32>>,
+    sm_occupancy: &Ring<Option<f32>>,
+    tensor_active: &Ring<Option<f32>>,
+    dram_active: &Ring<Option<f32>>,
+    nvlink_util: &Ring<Option<f32>>,
+    gpu_util: &Ring<Option<f32>>,
+    event_reasons: &Ring<Option<u64>>,
+) -> HintMedians {
+    let med =
+        |ring: &Ring<Option<f32>>| median_f32(ring.iter_last(MEDIAN_WINDOW).flatten().copied());
+    let (power_cap_flag, power_cap_hits, power_cap_samples) =
+        power_cap_majority(event_reasons.iter_last(MEDIAN_WINDOW).flatten().copied());
+
+    HintMedians {
+        sm_active: med(sm_active),
+        sm_occupancy: med(sm_occupancy),
+        tensor_active: med(tensor_active),
+        dram_active: med(dram_active),
+        nvlink_util: med(nvlink_util),
+        gpu_util: med(gpu_util),
+        power_cap_flag,
+        power_cap_hits,
+        power_cap_samples,
+    }
+}
+
+/// Evaluates the ordered hint rules (or non-profiling fallback) and builds a [`WhyReport`].
+#[must_use]
+pub fn evaluate_hint(gpu_index: u32, dcgm: DcgmStatus, evidence: HintEvidence) -> WhyReport {
+    let m = evidence.medians;
+    let profiling_enabled = !matches!(
+        dcgm,
+        DcgmStatus::ProfilingPaused | DcgmStatus::ProfilingReleased
+    );
+
+    if profiling_enabled && let Some(sm) = m.sm_active {
+        let idle_desc = if evidence.processes_visible {
+            "SM active under 5% while a process holds the GPU"
+        } else {
+            "SM active under 5% (processes not visible from this session)"
+        };
+        let candidates: [(HintKind, &'static str, bool); 8] = [
+            (
+                HintKind::PowerCap,
+                "the driver is cutting clocks to stay under the power limit",
+                m.power_cap_flag,
+            ),
+            (
+                HintKind::Idle,
+                idle_desc,
+                sm < 0.05 && (evidence.has_compute_process || !evidence.processes_visible),
+            ),
+            (
+                HintKind::Free,
+                "SM active under 5% and no compute process on the GPU",
+                sm < 0.05 && evidence.processes_visible && !evidence.has_compute_process,
+            ),
+            (
+                HintKind::ComputeOk,
+                "tensor active over 60%",
+                m.tensor_active.is_some_and(|v| v > 0.60),
+            ),
+            (
+                HintKind::HbmBound,
+                "HBM activity over 55% and tensor under 60%",
+                m.dram_active.is_some_and(|v| v > 0.55),
+            ),
+            (
+                HintKind::CommBound,
+                "NVLink over 60% and SM active under 50%",
+                m.nvlink_util.is_some_and(|v| v > 0.60) && sm < 0.50,
+            ),
+            (
+                HintKind::LowOccupancy,
+                "SM active over 50% but occupancy under 15%",
+                sm > 0.50 && m.sm_occupancy.is_some_and(|v| v < 0.15),
+            ),
+            (HintKind::Mixed, "no single limit stands out", true),
+        ];
+        return build_report(gpu_index, true, evidence, &candidates);
+    }
+
+    let util_idle = m.gpu_util.is_some_and(|u| u < 0.05);
+    let fallback_idle_desc = if evidence.processes_visible {
+        "GPU utilization under 5% while a process holds the GPU"
+    } else {
+        "GPU utilization under 5% (processes not visible from this session)"
+    };
+    let fallback_candidates: [(HintKind, &'static str, bool); 4] = [
+        (
+            HintKind::PowerCap,
+            "the driver is cutting clocks to stay under the power limit",
+            m.power_cap_flag,
+        ),
+        (
+            HintKind::Idle,
+            fallback_idle_desc,
+            util_idle && (evidence.has_compute_process || !evidence.processes_visible),
+        ),
+        (
+            HintKind::Free,
+            "GPU utilization under 5% and no compute process on the GPU",
+            util_idle && evidence.processes_visible && !evidence.has_compute_process,
+        ),
+        (
+            HintKind::NoCounters,
+            "profiling counters are unavailable",
+            true,
+        ),
+    ];
+    build_report(gpu_index, false, evidence, &fallback_candidates)
+}
+
+fn build_report(
+    gpu_index: u32,
+    profiling_available: bool,
+    evidence: HintEvidence,
+    candidates: &[(HintKind, &'static str, bool)],
+) -> WhyReport {
+    let mut winner = None;
+    let mut rules = Vec::with_capacity(candidates.len());
+    for &(kind, description, cond) in candidates {
+        let matched = winner.is_none() && cond;
+        if matched {
+            winner = Some(Hint::new(kind, description));
+        }
+        rules.push(HintRuleEntry {
+            kind,
+            label: kind.label(),
+            tone: kind.tone(),
+            description,
+            matched,
+        });
+    }
+    let hint = winner.unwrap_or_default();
+    let because = format!("Because {}.", hint.reason);
+    WhyReport {
+        gpu_index,
+        hint,
+        because,
+        profiling_available,
+        evidence,
+        rules,
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    fn active_evidence() -> HintEvidence {
+        HintEvidence {
+            medians: HintMedians {
+                sm_active: Some(0.40),
+                sm_occupancy: Some(0.30),
+                tensor_active: Some(0.20),
+                dram_active: Some(0.20),
+                nvlink_util: Some(0.20),
+                gpu_util: Some(0.50),
+                power_cap_flag: false,
+                power_cap_hits: 0,
+                power_cap_samples: 10,
+            },
+            sm_clock_mhz: Some(1980),
+            sm_max_clock_mhz: Some(1980),
+            power_w: Some(500.0),
+            power_limit_w: Some(700.0),
+            has_compute_process: true,
+            processes_visible: true,
+        }
+    }
+
+    fn assert_why_invariants(report: &WhyReport, expected_kind: HintKind, expected_tone: HintTone) {
+        assert_eq!(report.hint.kind, expected_kind);
+        assert_eq!(report.hint.label, expected_kind.label());
+        assert_eq!(report.hint.tone, expected_tone);
+        assert!(report.because.starts_with("Because "));
+        assert!(report.because.ends_with('.'));
+        let matched: Vec<_> = report.rules.iter().filter(|r| r.matched).collect();
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].kind, expected_kind);
+    }
+
+    #[test]
+    fn default_hint_is_no_counters() {
+        let h = Hint::default();
+        assert_eq!(h.kind, HintKind::NoCounters);
+        assert_eq!(HintKind::default(), HintKind::Mixed);
+        assert_eq!(HintTone::default(), HintTone::Dim);
+    }
+
+    #[test]
+    fn power_cap_strict_majority_checks_half_boundary() {
+        assert_eq!(power_cap_majority([]), (false, 0, 0));
+        assert_eq!(
+            power_cap_majority([reasons::SW_POWER_CAP, 0]),
+            (false, 1, 2)
+        );
+        assert_eq!(
+            power_cap_majority([reasons::SW_POWER_CAP, reasons::SW_POWER_CAP, 0]),
+            (true, 2, 3)
+        );
+        let five_of_ten = [
+            reasons::SW_POWER_CAP,
+            reasons::SW_POWER_CAP,
+            reasons::SW_POWER_CAP,
+            reasons::SW_POWER_CAP,
+            reasons::SW_POWER_CAP,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        assert_eq!(power_cap_majority(five_of_ten), (false, 5, 10));
+        let six_of_ten = [
+            reasons::SW_POWER_CAP,
+            reasons::SW_POWER_CAP,
+            reasons::SW_POWER_CAP,
+            reasons::SW_POWER_CAP,
+            reasons::SW_POWER_CAP,
+            reasons::SW_POWER_CAP | reasons::SW_THERMAL,
+            0,
+            0,
+            0,
+            0,
+        ];
+        assert_eq!(power_cap_majority(six_of_ten), (true, 6, 10));
+    }
+
+    #[test]
+    fn all_eight_ordered_profiling_rules_and_precedence() {
+        // 1. PowerCap wins even if tensor_active > 0.60 and sm_active < 0.05.
+        let mut ev = active_evidence();
+        ev.medians.power_cap_flag = true;
+        ev.medians.sm_active = Some(0.01);
+        ev.medians.tensor_active = Some(0.80);
+        let r = evaluate_hint(0, DcgmStatus::Connected, ev);
+        assert!(r.profiling_available);
+        assert_why_invariants(&r, HintKind::PowerCap, HintTone::Warn);
+        assert_eq!(r.hint.label, "power cap");
+
+        // 2a. Idle when sm_active < 0.05 and process exists.
+        let mut ev = active_evidence();
+        ev.medians.sm_active = Some(0.04);
+        ev.has_compute_process = true;
+        ev.processes_visible = true;
+        let r = evaluate_hint(1, DcgmStatus::Connected, ev);
+        assert_why_invariants(&r, HintKind::Idle, HintTone::Warn);
+
+        // 2b. Idle when sm_active < 0.05 and processes are NOT visible (merges Free into Idle).
+        let mut ev = active_evidence();
+        ev.medians.sm_active = Some(0.0);
+        ev.has_compute_process = false;
+        ev.processes_visible = false;
+        let r = evaluate_hint(1, DcgmStatus::Connected, ev);
+        assert_why_invariants(&r, HintKind::Idle, HintTone::Warn);
+
+        // 3. Free when sm_active < 0.05, processes visible, and no compute process.
+        let mut ev = active_evidence();
+        ev.medians.sm_active = Some(0.02);
+        ev.has_compute_process = false;
+        ev.processes_visible = true;
+        let r = evaluate_hint(2, DcgmStatus::Connected, ev);
+        assert_why_invariants(&r, HintKind::Free, HintTone::Dim);
+        assert_eq!(r.hint.label, "free");
+
+        // 4. ComputeOk when tensor_active > 0.60 (beats HbmBound even if dram > 0.55).
+        let mut ev = active_evidence();
+        ev.medians.sm_active = Some(0.85);
+        ev.medians.tensor_active = Some(0.65);
+        ev.medians.dram_active = Some(0.75);
+        let r = evaluate_hint(3, DcgmStatus::Demo, ev);
+        assert_why_invariants(&r, HintKind::ComputeOk, HintTone::Ok);
+        assert_eq!(r.hint.label, "compute \u{2713}");
+
+        // 5. HbmBound when dram_active > 0.55 (and tensor <= 0.60).
+        let mut ev = active_evidence();
+        ev.medians.tensor_active = Some(0.60);
+        ev.medians.dram_active = Some(0.56);
+        ev.medians.nvlink_util = Some(0.80);
+        let r = evaluate_hint(4, DcgmStatus::Connected, ev);
+        assert_why_invariants(&r, HintKind::HbmBound, HintTone::Warn);
+        assert_eq!(r.hint.label, "HBM-bound");
+
+        // 6. CommBound when nvlink_util > 0.60 && sm_active < 0.50.
+        let mut ev = active_evidence();
+        ev.medians.sm_active = Some(0.45);
+        ev.medians.nvlink_util = Some(0.61);
+        let r = evaluate_hint(5, DcgmStatus::Connected, ev);
+        assert_why_invariants(&r, HintKind::CommBound, HintTone::Warn);
+        assert_eq!(r.hint.label, "comm-bound");
+
+        // 6b. High nvlink_util does NOT trigger CommBound when sm_active >= 0.50.
+        let mut ev = active_evidence();
+        ev.medians.sm_active = Some(0.55);
+        ev.medians.sm_occupancy = Some(0.30);
+        ev.medians.nvlink_util = Some(0.80);
+        let r = evaluate_hint(5, DcgmStatus::Connected, ev);
+        assert_why_invariants(&r, HintKind::Mixed, HintTone::Dim);
+
+        // 7. LowOccupancy when sm_active > 0.50 && sm_occupancy < 0.15.
+        let mut ev = active_evidence();
+        ev.medians.sm_active = Some(0.55);
+        ev.medians.sm_occupancy = Some(0.12);
+        let r = evaluate_hint(6, DcgmStatus::Connected, ev);
+        assert_why_invariants(&r, HintKind::LowOccupancy, HintTone::Warn);
+        assert_eq!(r.hint.label, "low occupancy");
+
+        // 8. Mixed fallback when nothing else triggers.
+        let ev = active_evidence();
+        let r = evaluate_hint(7, DcgmStatus::Connected, ev);
+        assert_why_invariants(&r, HintKind::Mixed, HintTone::Dim);
+        assert_eq!(r.hint.label, "mixed");
+    }
+
+    #[test]
+    fn non_profiling_fallback_handles_paused_released_and_missing_sm_active() {
+        // PowerCap still wins when profiling is paused.
+        let mut ev = active_evidence();
+        ev.medians.power_cap_flag = true;
+        let r = evaluate_hint(0, DcgmStatus::ProfilingPaused, ev);
+        assert!(!r.profiling_available);
+        assert_why_invariants(&r, HintKind::PowerCap, HintTone::Warn);
+
+        // Idle via gpu_util < 0.05 with process.
+        let mut ev = active_evidence();
+        ev.medians.gpu_util = Some(0.03);
+        ev.has_compute_process = true;
+        ev.processes_visible = true;
+        let r = evaluate_hint(1, DcgmStatus::ProfilingReleased, ev);
+        assert!(!r.profiling_available);
+        assert_why_invariants(&r, HintKind::Idle, HintTone::Warn);
+
+        // Free merges into Idle via gpu_util < 0.05 when processes_visible == false.
+        let mut ev = active_evidence();
+        ev.medians.gpu_util = Some(0.01);
+        ev.has_compute_process = false;
+        ev.processes_visible = false;
+        let r = evaluate_hint(1, DcgmStatus::ProfilingPaused, ev);
+        assert_why_invariants(&r, HintKind::Idle, HintTone::Warn);
+
+        // Free via gpu_util < 0.05 when processes_visible == true and no process.
+        let mut ev = active_evidence();
+        ev.medians.gpu_util = Some(0.02);
+        ev.has_compute_process = false;
+        ev.processes_visible = true;
+        let r = evaluate_hint(2, DcgmStatus::ProfilingPaused, ev);
+        assert_why_invariants(&r, HintKind::Free, HintTone::Dim);
+
+        // NoCounters when gpu_util >= 0.05 (or missing) and no power cap, or Connected with sm_active == None.
+        let mut ev = active_evidence();
+        ev.medians.sm_active = None;
+        ev.medians.gpu_util = Some(0.80);
+        let r = evaluate_hint(3, DcgmStatus::Connected, ev);
+        assert!(!r.profiling_available);
+        assert_why_invariants(&r, HintKind::NoCounters, HintTone::Dim);
+        assert_eq!(r.hint.label, "no counters");
+    }
+
+    #[test]
+    fn compute_medians_uses_last_ten_ticks_ignoring_blanks() {
+        let mut sm = Ring::with_capacity(20);
+        let mut occ = Ring::with_capacity(20);
+        let mut ten = Ring::with_capacity(20);
+        let mut dram = Ring::with_capacity(20);
+        let mut nv = Ring::with_capacity(20);
+        let mut gu = Ring::with_capacity(20);
+        let mut reasons_ring = Ring::with_capacity(20);
+
+        // Old values outside the last-10 window.
+        for _ in 0..5 {
+            sm.push(Some(0.01));
+            occ.push(Some(0.01));
+            ten.push(Some(0.01));
+            dram.push(Some(0.01));
+            nv.push(Some(0.01));
+            gu.push(Some(0.01));
+            reasons_ring.push(Some(0));
+        }
+        // Last 10 ticks: 8 values and 2 Blank gaps; 5 of 8 have SW_POWER_CAP.
+        for i in 0..10 {
+            if i % 5 == 0 {
+                sm.push(None);
+                occ.push(None);
+                ten.push(None);
+                dram.push(None);
+                nv.push(None);
+                gu.push(None);
+                reasons_ring.push(None);
+            } else {
+                sm.push(Some(0.80));
+                occ.push(Some(0.35));
+                ten.push(Some(0.70));
+                dram.push(Some(0.45));
+                nv.push(Some(0.25));
+                gu.push(Some(0.95));
+                reasons_ring.push(Some(if i <= 6 { reasons::SW_POWER_CAP } else { 0 }));
+            }
+        }
+
+        let m = compute_medians(&sm, &occ, &ten, &dram, &nv, &gu, &reasons_ring);
+        assert_eq!(m.sm_active, Some(0.80));
+        assert_eq!(m.sm_occupancy, Some(0.35));
+        assert_eq!(m.tensor_active, Some(0.70));
+        assert_eq!(m.dram_active, Some(0.45));
+        assert_eq!(m.nvlink_util, Some(0.25));
+        assert_eq!(m.gpu_util, Some(0.95));
+        assert!(m.power_cap_flag);
+        assert_eq!(m.power_cap_hits, 5);
+        assert_eq!(m.power_cap_samples, 8);
+    }
+}

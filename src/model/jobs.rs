@@ -1,0 +1,1165 @@
+// src/model/jobs.rs
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: 2026 The smtop authors
+
+//! Process-tree job grouping, selected-`GPU` following, and within-job outliers.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
+
+use crate::model::ring::median_f32;
+use crate::snapshot::{GpuSample, ProcInfo, ProcessList};
+
+/// Minimum number of `GPU`s in a job before within-job outliers (`◆`) are evaluated.
+pub const OUTLIER_MIN_GPUS: usize = 3;
+
+/// `SM` active median deviation threshold (`12` percentage points) for marking an outlier (`◆`).
+pub const OUTLIER_THRESHOLD: f32 = 0.12;
+
+const STOP_NAMES: &[&str] = &[
+    "init",
+    "systemd",
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "dash",
+    "ksh",
+    "csh",
+    "tcsh",
+    "sshd",
+    "tmux",
+    "tmux: server",
+    "screen",
+    "containerd-shim",
+    "containerd-shim-runc-v2",
+    "conmon",
+    "dockerd",
+];
+
+const LAUNCHER_VALUE_FLAGS: &[&str] = &[
+    "--nproc",
+    "--nproc_per_node",
+    "--nproc-per-node",
+    "--nnodes",
+    "--node_rank",
+    "--node-rank",
+    "--master_addr",
+    "--master-addr",
+    "--master_port",
+    "--master-port",
+    "--rdzv_id",
+    "--rdzv-id",
+    "--rdzv_backend",
+    "--rdzv-backend",
+    "--rdzv_endpoint",
+    "--rdzv-endpoint",
+    "--max_restarts",
+    "--max-restarts",
+    "--log_dir",
+    "--log-dir",
+    "--num_gpus",
+    "--num_nodes",
+    "--hostfile",
+    "--config_file",
+    "-p",
+];
+
+/// Aggregated non-`GPU` descendant processes (such as dataloader workers) under a job root.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WorkerSummary {
+    /// Number of non-`GPU` descendant processes.
+    pub count: usize,
+    /// Summed `CPU` usage in logical cores (`1.0` = one core busy).
+    pub cpu_cores: f32,
+    /// Summed resident memory (`RSS`) in bytes.
+    pub rss_bytes: u64,
+}
+
+/// One `GPU` (or `MIG` slice) allocation held by a [`JobRank`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RankGpuUsage {
+    /// `DCGM` `GPU` index.
+    pub gpu_index: u32,
+    /// `MIG` instance id, when running on a slice.
+    pub gpu_instance: Option<u32>,
+    /// `GPU` framebuffer memory used in bytes, when reported by `NVML`.
+    pub used_bytes: Option<u64>,
+    /// Driver per-process `GPU` utilization share (`0.0..=1.0`), when reported.
+    pub share: Option<f32>,
+}
+
+/// One `GPU`-holding process belonging to a [`Job`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct JobRank {
+    /// Process identifier.
+    pub pid: u32,
+    /// Host `/proc` metadata, or `None` when unreadable or exited.
+    pub proc_info: Option<ProcInfo>,
+    /// `LOCAL_RANK` from the environment, when readable.
+    pub local_rank: Option<u32>,
+    /// Sorted unique `GPU` indices held by this process.
+    pub gpus: Vec<u32>,
+    /// Detailed per-`GPU` / per-slice memory and share entries.
+    pub usages: Vec<RankGpuUsage>,
+    /// Summed `GPU` memory used across `usages` in bytes.
+    pub gpu_mem_bytes: u64,
+    /// Mean driver `GPU` utilization share across `usages`, when available.
+    pub mean_share: Option<f32>,
+}
+
+/// A grouped workload consisting of a root process, its `GPU`-holding ranks, and worker summary.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Job {
+    /// Process identifier of the job root.
+    pub root_pid: u32,
+    /// Host `/proc` metadata for the root process, when available.
+    pub root_proc: Option<ProcInfo>,
+    /// Whether `root_pid` itself holds a `GPU`.
+    pub root_holds_gpu: bool,
+    /// Owner user name (from root or first readable rank).
+    pub user: Option<String>,
+    /// Short container identifier (from root or first readable rank).
+    pub container: Option<String>,
+    /// Shortened command name without rank count (for example `"torchrun train.py"`).
+    pub name: String,
+    /// Display label including `" · N ranks"` when `ranks.len() > 1`.
+    pub label: String,
+    /// Sorted unique `GPU` indices used by any rank in this job.
+    pub gpus: Vec<u32>,
+    /// Total `GPU` memory held across all ranks in bytes.
+    pub gpu_mem_bytes: u64,
+    /// Ordered `GPU`-holding processes in this job.
+    pub ranks: Vec<JobRank>,
+    /// Non-`GPU` descendant worker summary.
+    pub workers: WorkerSummary,
+    /// Sorted `GPU` indices within this job marked as `SM` active outliers (`◆`).
+    pub outlier_gpus: Vec<u32>,
+}
+
+fn basename(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    trimmed.rsplit('/').next().unwrap_or(trimmed)
+}
+
+fn matches_stop_name(raw: &str) -> bool {
+    let clean = raw.trim();
+    if STOP_NAMES.contains(&clean) {
+        return true;
+    }
+    let no_dash = clean.trim_start_matches('-');
+    STOP_NAMES.contains(&no_dash)
+}
+
+/// Checks whether `proc_info` matches the ancestor-walk stop list (`init`, `systemd`,
+/// shells, `sshd`, `tmux`, `screen`, or container shims).
+#[must_use]
+pub fn is_stop_process(proc_info: &ProcInfo) -> bool {
+    if proc_info.pid <= 1 || matches_stop_name(&proc_info.comm) {
+        return true;
+    }
+    if let Some(cmdline) = &proc_info.cmdline {
+        let trimmed = cmdline.trim();
+        if trimmed.starts_with("tmux: server") {
+            return true;
+        }
+        if let Some(arg0) = trimmed.split([' ', '\t', '\0']).find(|tok| !tok.is_empty()) {
+            let base = basename(arg0).trim_end_matches(':');
+            if matches_stop_name(base) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Groups `GPU`-holding processes into [`Job`]s using the `HostSample.procs` tree.
+#[must_use]
+pub fn group_jobs(
+    gpus: &[GpuSample],
+    processes: &ProcessList,
+    host_procs: &[ProcInfo],
+) -> Vec<Job> {
+    let ProcessList::Listed(gpu_procs) = processes else {
+        return Vec::new();
+    };
+
+    let mut usages_by_pid = collect_usages(gpus, gpu_procs);
+    if usages_by_pid.is_empty() {
+        return Vec::new();
+    }
+
+    let gpu_pids: HashSet<u32> = usages_by_pid.keys().copied().collect();
+    let proc_by_pid: HashMap<u32, &ProcInfo> = host_procs.iter().map(|p| (p.pid, p)).collect();
+    let mut children_by_ppid: HashMap<u32, Vec<u32>> = HashMap::new();
+    for p in host_procs {
+        children_by_ppid.entry(p.ppid).or_default().push(p.pid);
+    }
+
+    let members_by_root = partition_by_root(&gpu_pids, &proc_by_pid);
+    let all_roots: HashSet<u32> = members_by_root.keys().copied().collect();
+    let mut jobs = Vec::with_capacity(members_by_root.len());
+
+    for (root_pid, member_pids) in members_by_root {
+        let workers = summarize_workers(
+            root_pid,
+            &children_by_ppid,
+            &proc_by_pid,
+            &gpu_pids,
+            &all_roots,
+        );
+        jobs.push(build_job(
+            root_pid,
+            &member_pids,
+            &mut usages_by_pid,
+            &proc_by_pid,
+            &gpu_pids,
+            workers,
+        ));
+    }
+
+    jobs.sort_by_key(|j| (j.gpus.first().copied().unwrap_or(u32::MAX), j.root_pid));
+    jobs
+}
+
+fn collect_usages(
+    gpus: &[GpuSample],
+    gpu_procs: &[crate::snapshot::GpuProcess],
+) -> HashMap<u32, Vec<RankGpuUsage>> {
+    let uuid_to_index: HashMap<&str, u32> = gpus
+        .iter()
+        .filter(|g| !g.uuid.is_empty())
+        .map(|g| (g.uuid.as_str(), g.index))
+        .collect();
+
+    let mut usages_by_pid: HashMap<u32, Vec<RankGpuUsage>> = HashMap::new();
+    for gp in gpu_procs {
+        if gp.gpu_uuid.is_empty() {
+            continue;
+        }
+        let Some(&gpu_index) = uuid_to_index.get(gp.gpu_uuid.as_str()) else {
+            continue;
+        };
+        usages_by_pid.entry(gp.pid).or_default().push(RankGpuUsage {
+            gpu_index,
+            gpu_instance: gp.gpu_instance,
+            used_bytes: gp.used_bytes,
+            share: gp.share,
+        });
+    }
+    usages_by_pid
+}
+
+fn partition_by_root(
+    gpu_pids: &HashSet<u32>,
+    proc_by_pid: &HashMap<u32, &ProcInfo>,
+) -> HashMap<u32, Vec<u32>> {
+    let mut chains: HashMap<u32, Vec<u32>> = HashMap::with_capacity(gpu_pids.len());
+    let mut descendant_counts: HashMap<u32, usize> = HashMap::new();
+    let mut sorted_gpu_pids: Vec<u32> = gpu_pids.iter().copied().collect();
+    sorted_gpu_pids.sort_unstable();
+
+    for &gpid in &sorted_gpu_pids {
+        let mut chain = vec![gpid];
+        let mut visited = HashSet::from([gpid]);
+        let mut cur_parent = proc_by_pid.get(&gpid).map_or(0, |p| p.ppid);
+        while cur_parent > 1 {
+            if !visited.insert(cur_parent) {
+                break;
+            }
+            let Some(&parent) = proc_by_pid.get(&cur_parent) else {
+                break;
+            };
+            if is_stop_process(parent) {
+                break;
+            }
+            chain.push(cur_parent);
+            cur_parent = parent.ppid;
+        }
+        for &anc in &chain {
+            *descendant_counts.entry(anc).or_insert(0) += 1;
+        }
+        chains.insert(gpid, chain);
+    }
+
+    let qualifies = |pid: u32| -> bool {
+        gpu_pids.contains(&pid) || descendant_counts.get(&pid).copied().unwrap_or(0) >= 2
+    };
+
+    let mut members_by_root: HashMap<u32, Vec<u32>> = HashMap::new();
+    for &gpid in &sorted_gpu_pids {
+        let chain = &chains[&gpid];
+        let mut chosen = chain
+            .iter()
+            .rev()
+            .copied()
+            .find(|&cand| qualifies(cand))
+            .unwrap_or(gpid);
+
+        if chosen != gpid
+            && let Some(other_chain) = chains.get(&chosen)
+            && other_chain.contains(&gpid)
+        {
+            chosen = chain
+                .iter()
+                .copied()
+                .filter(|p| other_chain.contains(p) && qualifies(*p))
+                .min()
+                .unwrap_or(chosen);
+        }
+
+        members_by_root.entry(chosen).or_default().push(gpid);
+    }
+    members_by_root
+}
+
+fn build_job(
+    root_pid: u32,
+    member_pids: &[u32],
+    usages_by_pid: &mut HashMap<u32, Vec<RankGpuUsage>>,
+    proc_by_pid: &HashMap<u32, &ProcInfo>,
+    gpu_pids: &HashSet<u32>,
+    workers: WorkerSummary,
+) -> Job {
+    let mut ranks = Vec::with_capacity(member_pids.len());
+    let mut job_gpus = Vec::new();
+    let mut job_mem: u64 = 0;
+
+    for &pid in member_pids {
+        let mut usages = usages_by_pid.remove(&pid).unwrap_or_default();
+        usages.sort_by_key(|u| (u.gpu_index, u.gpu_instance));
+
+        let mut rank_gpus: Vec<u32> = usages.iter().map(|u| u.gpu_index).collect();
+        rank_gpus.dedup();
+        job_gpus.extend(rank_gpus.iter().copied());
+
+        let gpu_mem_bytes = usages
+            .iter()
+            .fold(0u64, |acc, u| acc.saturating_add(u.used_bytes.unwrap_or(0)));
+        job_mem = job_mem.saturating_add(gpu_mem_bytes);
+
+        let mut share_sum = 0.0_f32;
+        let mut share_count = 0.0_f32;
+        for u in &usages {
+            if let Some(s) = u.share {
+                share_sum += s;
+                share_count += 1.0;
+            }
+        }
+        let mean_share = (share_count > 0.0).then(|| share_sum / share_count);
+        let proc_info = proc_by_pid.get(&pid).copied().cloned();
+        let local_rank = proc_info.as_ref().and_then(|p| p.local_rank);
+
+        ranks.push(JobRank {
+            pid,
+            proc_info,
+            local_rank,
+            gpus: rank_gpus,
+            usages,
+            gpu_mem_bytes,
+            mean_share,
+        });
+    }
+
+    ranks.sort_by_key(|r| {
+        (
+            r.local_rank.is_none(),
+            r.local_rank,
+            r.gpus.first().copied().unwrap_or(u32::MAX),
+            r.pid,
+        )
+    });
+
+    job_gpus.sort_unstable();
+    job_gpus.dedup();
+
+    let root_proc = proc_by_pid.get(&root_pid).copied().cloned();
+    let root_holds_gpu = gpu_pids.contains(&root_pid);
+    let user = root_proc.as_ref().and_then(|p| p.user.clone()).or_else(|| {
+        ranks
+            .iter()
+            .find_map(|r| r.proc_info.as_ref().and_then(|p| p.user.clone()))
+    });
+    let container = root_proc
+        .as_ref()
+        .and_then(|p| p.container.clone())
+        .or_else(|| {
+            ranks
+                .iter()
+                .find_map(|r| r.proc_info.as_ref().and_then(|p| p.container.clone()))
+        });
+
+    let name = shorten_job_name(root_proc.as_ref(), root_pid);
+    let label = if ranks.len() > 1 {
+        format!("{name} \u{b7} {} ranks", ranks.len())
+    } else {
+        name.clone()
+    };
+
+    Job {
+        root_pid,
+        root_proc,
+        root_holds_gpu,
+        user,
+        container,
+        name,
+        label,
+        gpus: job_gpus,
+        gpu_mem_bytes: job_mem,
+        ranks,
+        workers,
+        outlier_gpus: Vec::new(),
+    }
+}
+
+fn summarize_workers(
+    root_pid: u32,
+    children_by_ppid: &HashMap<u32, Vec<u32>>,
+    proc_by_pid: &HashMap<u32, &ProcInfo>,
+    gpu_pids: &HashSet<u32>,
+    all_roots: &HashSet<u32>,
+) -> WorkerSummary {
+    let mut summary = WorkerSummary::default();
+    let mut visited = HashSet::from([root_pid]);
+    let mut queue = VecDeque::from([root_pid]);
+
+    while let Some(curr) = queue.pop_front() {
+        let Some(children) = children_by_ppid.get(&curr) else {
+            continue;
+        };
+        for &child in children {
+            if !visited.insert(child) || all_roots.contains(&child) {
+                continue;
+            }
+            let Some(&child_proc) = proc_by_pid.get(&child) else {
+                continue;
+            };
+            if is_stop_process(child_proc) {
+                continue;
+            }
+            queue.push_back(child);
+            if !gpu_pids.contains(&child) {
+                summary.count += 1;
+                summary.cpu_cores += child_proc.cpu_cores;
+                summary.rss_bytes = summary
+                    .rss_bytes
+                    .saturating_add(child_proc.rss_bytes.unwrap_or(0));
+            }
+        }
+    }
+
+    summary
+}
+
+fn is_python_interpreter(prog: &str) -> bool {
+    prog == "python" || prog == "python3" || prog.starts_with("python3.")
+}
+
+fn is_known_launcher(name: &str) -> bool {
+    matches!(
+        name,
+        "torchrun" | "vllm" | "deepspeed" | "accelerate" | "tritonserver" | "sglang" | "pytest"
+    )
+}
+
+fn shorten_job_name(root_proc: Option<&ProcInfo>, root_pid: u32) -> String {
+    let Some(proc_info) = root_proc else {
+        return format!("pid {root_pid}");
+    };
+
+    let tokens: Vec<&str> = proc_info
+        .cmdline
+        .as_deref()
+        .map(|s| {
+            s.split([' ', '\t', '\0'])
+                .filter(|tok| !tok.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if tokens.is_empty() {
+        let comm = proc_info.comm.trim();
+        return if comm.is_empty() {
+            format!("pid {root_pid}")
+        } else {
+            comm.to_owned()
+        };
+    }
+
+    let mut prog = basename(tokens[0]);
+    let mut idx = 1usize;
+
+    if is_python_interpreter(prog) {
+        while idx < tokens.len() {
+            let tok = tokens[idx];
+            if tok == "-m" {
+                if let Some(&module) = tokens.get(idx + 1) {
+                    if module == "torch.distributed.run" || module.ends_with(".torchrun") {
+                        prog = "torchrun";
+                        idx += 2;
+                        break;
+                    } else if module.starts_with("vllm") {
+                        prog = "vllm";
+                        idx += 2;
+                        break;
+                    }
+                    let short_mod = module.rsplit('.').next().unwrap_or(module);
+                    return format!("{prog} -m {short_mod}");
+                }
+                break;
+            }
+            if matches!(tok, "-W" | "-X") {
+                idx += 2;
+                continue;
+            }
+            if tok.starts_with('-') {
+                idx += 1;
+                continue;
+            }
+            let cand = basename(tok);
+            if is_known_launcher(cand) {
+                prog = cand;
+                idx += 1;
+            }
+            break;
+        }
+    }
+
+    let rest = if idx <= tokens.len() {
+        &tokens[idx..]
+    } else {
+        &[]
+    };
+
+    match prog {
+        "torchrun" | "deepspeed" | "accelerate" => shorten_launcher(prog, rest),
+        "vllm" => shorten_vllm(rest),
+        p if is_python_interpreter(p) => {
+            if let Some(&script) = rest.iter().find(|tok| !tok.starts_with('-')) {
+                format!("{prog} {}", basename(script))
+            } else {
+                prog.to_owned()
+            }
+        }
+        _ => {
+            if let Some(&first) = rest.first()
+                && !first.starts_with('-')
+            {
+                format!("{prog} {}", basename(first))
+            } else {
+                prog.to_owned()
+            }
+        }
+    }
+}
+
+fn shorten_launcher(prog: &str, rest: &[&str]) -> String {
+    let mut i = 0usize;
+    while i < rest.len() {
+        let tok = rest[i];
+        if tok == "-m" {
+            if let Some(&module) = rest.get(i + 1) {
+                let short_mod = module.rsplit('.').next().unwrap_or(module);
+                return format!("{prog} {short_mod}");
+            }
+            break;
+        }
+        if LAUNCHER_VALUE_FLAGS.contains(&tok) {
+            i += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return format!("{prog} {}", basename(tok));
+    }
+    prog.to_owned()
+}
+
+fn shorten_vllm(rest: &[&str]) -> String {
+    let mut parts = Vec::with_capacity(2);
+    let mut i = 0usize;
+    while i < rest.len() && parts.len() < 2 {
+        let tok = rest[i];
+        if let Some(val) = tok.strip_prefix("--model=") {
+            parts.push(basename(val));
+            i += 1;
+            continue;
+        }
+        if tok == "--model" {
+            if let Some(&val) = rest.get(i + 1) {
+                parts.push(basename(val));
+            }
+            i += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            i += if tok.contains('=') { 1 } else { 2 };
+            continue;
+        }
+        parts.push(basename(tok));
+        i += 1;
+    }
+    if parts.is_empty() {
+        "vllm".to_owned()
+    } else {
+        format!("vllm {}", parts.join(" "))
+    }
+}
+
+/// Marks within-job `SM` active outliers (`◆`) on jobs spanning at least 3 `GPU`s
+/// and returns the set of outlier `GPU` indices.
+pub fn detect_outliers<S: std::hash::BuildHasher>(
+    jobs: &mut [Job],
+    sm_medians: &HashMap<u32, f32, S>,
+) -> HashSet<u32> {
+    let mut outliers = HashSet::new();
+    for job in jobs {
+        job.outlier_gpus.clear();
+        if job.gpus.len() < OUTLIER_MIN_GPUS {
+            continue;
+        }
+        let available: Vec<(u32, f32)> = job
+            .gpus
+            .iter()
+            .filter_map(|&g| sm_medians.get(&g).copied().map(|v| (g, v)))
+            .collect();
+        if available.len() < OUTLIER_MIN_GPUS {
+            continue;
+        }
+        let Some(job_median) = median_f32(available.iter().map(|&(_, v)| v)) else {
+            continue;
+        };
+        for &(gpu_index, gpu_sm) in &available {
+            if (gpu_sm - job_median).abs() > OUTLIER_THRESHOLD {
+                job.outlier_gpus.push(gpu_index);
+                outliers.insert(gpu_index);
+            }
+        }
+    }
+    outliers
+}
+
+/// Finds the primary [`Job`] holding `selected_gpu`, if any.
+#[must_use]
+pub fn job_for_gpu(jobs: &[Job], selected_gpu: u32) -> Option<&Job> {
+    jobs.iter().find(|j| j.gpus.contains(&selected_gpu))
+}
+
+/// Returns the `GPU` indices of `selected_gpu`'s job, or `all_gpus` if `selected_gpu` has no job.
+#[must_use]
+pub fn followed_gpus(jobs: &[Job], all_gpus: &[u32], selected_gpu: u32) -> Vec<u32> {
+    job_for_gpu(jobs, selected_gpu).map_or_else(|| all_gpus.to_vec(), |job| job.gpus.clone())
+}
+
+/// Returns all jobs ordered with jobs on `selected_gpu` first.
+#[must_use]
+pub fn jobs_for_selection(jobs: &[Job], selected_gpu: u32) -> Vec<&Job> {
+    let mut selected = Vec::new();
+    let mut others = Vec::new();
+    for job in jobs {
+        if job.gpus.contains(&selected_gpu) {
+            selected.push(job);
+        } else {
+            others.push(job);
+        }
+    }
+    selected.extend(others);
+    selected
+}
+
+/// Formats sorted `GPU` indices compactly as contiguous ranges (for example `[6, 7]` -> `"6-7"`).
+#[must_use]
+pub fn format_gpu_list(gpus: &[u32]) -> String {
+    let Some(&first) = gpus.first() else {
+        return String::new();
+    };
+    let mut out = String::new();
+    let mut start = first;
+    let mut end = first;
+
+    for &g in &gpus[1..] {
+        if g == end || g == end.saturating_add(1) {
+            end = g;
+        } else {
+            append_range(&mut out, start, end);
+            start = g;
+            end = g;
+        }
+    }
+    append_range(&mut out, start, end);
+    out
+}
+
+fn append_range(out: &mut String, start: u32, end: u32) {
+    if !out.is_empty() {
+        out.push(',');
+    }
+    if start == end {
+        let _ = write!(out, "{start}");
+    } else {
+        let _ = write!(out, "{start}-{end}");
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use crate::snapshot::GpuProcess;
+
+    fn make_gpus(n: u32) -> Vec<GpuSample> {
+        (0..n)
+            .map(|i| GpuSample {
+                index: i,
+                uuid: format!("GPU-{i}"),
+                ..GpuSample::default()
+            })
+            .collect()
+    }
+
+    fn proc_entry(
+        pid: u32,
+        parent_pid: u32,
+        comm: &str,
+        cmdline: Option<&str>,
+        local_rank: Option<u32>,
+        cpu_cores: f32,
+        rss_bytes: Option<u64>,
+    ) -> ProcInfo {
+        ProcInfo {
+            pid,
+            ppid: parent_pid,
+            uid: Some(1000),
+            user: Some("alice".to_owned()),
+            comm: comm.to_owned(),
+            cmdline: cmdline.map(str::to_owned),
+            start_ticks: 100,
+            cpu_cores,
+            rss_bytes,
+            container: None,
+            local_rank,
+        }
+    }
+
+    #[test]
+    fn stop_list_matches_comm_and_cmdline_basename_including_login_shells() {
+        for name in [
+            "init",
+            "systemd",
+            "sh",
+            "bash",
+            "zsh",
+            "fish",
+            "dash",
+            "ksh",
+            "csh",
+            "tcsh",
+            "sshd",
+            "tmux",
+            "tmux: server",
+            "screen",
+            "containerd-shim",
+            "containerd-shim-runc-v2",
+            "conmon",
+            "dockerd",
+        ] {
+            let p = proc_entry(10, 1, name, None, None, 0.0, None);
+            assert!(is_stop_process(&p), "comm {name} should stop walk");
+        }
+
+        // Shell script whose comm is script name, but cmdline[0] basename is bash.
+        let script = proc_entry(
+            11,
+            1,
+            "launch.sh",
+            Some("/bin/bash ./launch.sh"),
+            None,
+            0.0,
+            None,
+        );
+        assert!(is_stop_process(&script));
+
+        // Login shell "-zsh" and tmux server cmdline.
+        let login = proc_entry(12, 1, "custom", Some("-zsh"), None, 0.0, None);
+        assert!(is_stop_process(&login));
+        let tmux_cmd = proc_entry(14, 1, "custom", Some("tmux: server"), None, 0.0, None);
+        assert!(is_stop_process(&tmux_cmd));
+
+        // Ordinary ML launcher is NOT stopped.
+        let torchrun = proc_entry(
+            13,
+            10,
+            "torchrun",
+            Some("/usr/bin/python3 /usr/bin/torchrun train.py"),
+            None,
+            0.1,
+            None,
+        );
+        assert!(!is_stop_process(&torchrun));
+    }
+
+    #[test]
+    fn torchrun_job_groups_eight_ranks_orders_by_local_rank_and_sums_workers() {
+        let gpus = make_gpus(8);
+        let mut host_procs = vec![
+            proc_entry(1, 0, "systemd", Some("/sbin/init"), None, 0.0, None),
+            proc_entry(100, 1, "sshd", Some("/usr/sbin/sshd"), None, 0.0, None),
+            proc_entry(200, 100, "bash", Some("-bash"), None, 0.0, None),
+            proc_entry(
+                4100,
+                200,
+                "torchrun",
+                Some(
+                    "/opt/conda/bin/python3 /opt/conda/bin/torchrun --nproc_per_node=8 /workspace/train.py --bf16",
+                ),
+                None,
+                0.2,
+                Some(500 << 20),
+            ),
+        ];
+
+        // Create ranks in reverse GPU order with explicit local_rank to verify local_rank sorting.
+        let mut gpu_procs = Vec::new();
+        for rank in 0..8u32 {
+            let gpu_idx = 7 - rank;
+            let pid = 4120 + rank;
+            host_procs.push(proc_entry(
+                pid,
+                4100,
+                "python3",
+                Some("python3 /workspace/train.py --bf16"),
+                Some(rank),
+                1.0,
+                Some(16 << 30),
+            ));
+            gpu_procs.push(GpuProcess {
+                pid,
+                gpu_uuid: format!("GPU-{gpu_idx}"),
+                gpu_instance: None,
+                used_bytes: Some(70 << 30),
+                share: Some(0.95),
+            });
+            // Two dataloader workers per rank (16 total).
+            for w in 0..2u32 {
+                host_procs.push(proc_entry(
+                    5000 + rank * 10 + w,
+                    pid,
+                    "pt_data_worker",
+                    Some("python3 /workspace/train.py"),
+                    None,
+                    1.5,
+                    Some(1 << 30),
+                ));
+            }
+        }
+
+        let jobs = group_jobs(&gpus, &ProcessList::Listed(gpu_procs), &host_procs);
+        assert_eq!(jobs.len(), 1);
+        let job = &jobs[0];
+        assert_eq!(job.root_pid, 4100);
+        assert!(!job.root_holds_gpu);
+        assert_eq!(job.name, "torchrun train.py");
+        assert_eq!(job.label, "torchrun train.py \u{b7} 8 ranks");
+        assert_eq!(job.gpus, (0..8).collect::<Vec<_>>());
+        assert_eq!(job.ranks.len(), 8);
+        assert_eq!(
+            job.ranks.iter().map(|r| r.local_rank).collect::<Vec<_>>(),
+            (0..8).map(Some).collect::<Vec<_>>()
+        );
+        assert_eq!(job.workers.count, 16);
+        assert!((job.workers.cpu_cores - 24.0).abs() < 1e-4);
+        assert_eq!(job.workers.rss_bytes, 16 << 30);
+    }
+
+    #[test]
+    fn shell_stop_list_keeps_sibling_jobs_separate_and_selection_follows_job() {
+        let gpus = make_gpus(4);
+        let host_procs = vec![
+            proc_entry(50, 1, "tmux: server", Some("tmux"), None, 0.0, None),
+            proc_entry(60, 50, "bash", Some("/bin/bash"), None, 0.0, None),
+            // Job A: single-process vllm holding GPUs 0 and 1.
+            proc_entry(
+                9001,
+                60,
+                "vllm",
+                Some("vllm serve meta-llama/llama-3.1-70b --tp 2"),
+                None,
+                2.0,
+                Some(8 << 30),
+            ),
+            // Job B: main GPU-holding process 9002 on GPU 2 with child GPU-holding worker 9003 on GPU 3.
+            proc_entry(
+                9002,
+                60,
+                "python",
+                Some("python -u serve.py"),
+                None,
+                1.0,
+                Some(4 << 30),
+            ),
+            proc_entry(
+                9003,
+                9002,
+                "python",
+                Some("python worker.py"),
+                None,
+                1.0,
+                Some(4 << 30),
+            ),
+        ];
+
+        let gpu_procs = vec![
+            GpuProcess {
+                pid: 9001,
+                gpu_uuid: "GPU-0".to_owned(),
+                gpu_instance: None,
+                used_bytes: Some(37 << 30),
+                share: Some(0.5),
+            },
+            GpuProcess {
+                pid: 9001,
+                gpu_uuid: "GPU-1".to_owned(),
+                gpu_instance: None,
+                used_bytes: Some(37 << 30),
+                share: Some(0.5),
+            },
+            GpuProcess {
+                pid: 9003,
+                gpu_uuid: "GPU-3".to_owned(),
+                gpu_instance: None,
+                used_bytes: Some(20 << 30),
+                share: Some(0.4),
+            },
+            GpuProcess {
+                pid: 9002,
+                gpu_uuid: "GPU-2".to_owned(),
+                gpu_instance: None,
+                used_bytes: Some(20 << 30),
+                share: Some(0.4),
+            },
+        ];
+
+        let jobs = group_jobs(&gpus, &ProcessList::Listed(gpu_procs), &host_procs);
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].root_pid, 9001);
+        assert!(jobs[0].root_holds_gpu);
+        assert_eq!(jobs[0].gpus, vec![0, 1]);
+        assert_eq!(jobs[0].name, "vllm serve llama-3.1-70b");
+
+        assert_eq!(jobs[1].root_pid, 9002);
+        assert!(jobs[1].root_holds_gpu);
+        assert_eq!(jobs[1].gpus, vec![2, 3]);
+        assert_eq!(jobs[1].name, "python serve.py");
+        assert_eq!(jobs[1].ranks[0].pid, 9002);
+        assert_eq!(jobs[1].ranks[1].pid, 9003);
+
+        let all = [0, 1, 2, 3];
+        assert_eq!(followed_gpus(&jobs, &all, 0), vec![0, 1]);
+        assert_eq!(followed_gpus(&jobs, &all, 3), vec![2, 3]);
+        assert_eq!(
+            followed_gpus(&jobs, &[0, 1, 2, 3, 4], 4),
+            vec![0, 1, 2, 3, 4]
+        );
+
+        let ordered = jobs_for_selection(&jobs, 3);
+        assert_eq!(ordered[0].root_pid, 9002);
+        assert_eq!(ordered[1].root_pid, 9001);
+    }
+
+    #[test]
+    fn handles_unavailable_empty_and_ppid_cycles() {
+        let gpus = make_gpus(3);
+        assert!(group_jobs(&gpus, &ProcessList::Unavailable, &[]).is_empty());
+        assert!(group_jobs(&gpus, &ProcessList::Listed(Vec::new()), &[]).is_empty());
+
+        let host_procs = vec![
+            proc_entry(
+                300,
+                301,
+                "python",
+                Some("python -m pkg.mod"),
+                None,
+                1.0,
+                None,
+            ),
+            proc_entry(301, 300, "python", None, None, 1.0, None),
+        ];
+        let gpu_procs = vec![
+            GpuProcess {
+                pid: 300,
+                gpu_uuid: "GPU-0".to_owned(),
+                gpu_instance: None,
+                used_bytes: Some(10 << 30),
+                share: None,
+            },
+            GpuProcess {
+                pid: 301,
+                gpu_uuid: "GPU-1".to_owned(),
+                gpu_instance: None,
+                used_bytes: Some(10 << 30),
+                share: None,
+            },
+            GpuProcess {
+                pid: 400,
+                gpu_uuid: "GPU-2".to_owned(),
+                gpu_instance: None,
+                used_bytes: Some(5 << 30),
+                share: None,
+            },
+            GpuProcess {
+                pid: 999,
+                gpu_uuid: "GPU-NONEXISTENT".to_owned(),
+                gpu_instance: None,
+                used_bytes: None,
+                share: None,
+            },
+        ];
+
+        let jobs = group_jobs(&gpus, &ProcessList::Listed(gpu_procs), &host_procs);
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].root_pid, 300);
+        assert_eq!(jobs[0].gpus, vec![0, 1]);
+        assert_eq!(jobs[0].name, "python -m mod");
+        assert_eq!(jobs[1].root_pid, 400);
+        assert_eq!(jobs[1].name, "pid 400");
+    }
+
+    #[test]
+    fn shortens_module_and_launcher_command_variants() {
+        let gpus = make_gpus(3);
+        let host_procs = vec![
+            proc_entry(
+                500,
+                1,
+                "python3",
+                Some("python3 -W ignore -m torch.distributed.run --nproc 1 run.py"),
+                None,
+                1.0,
+                None,
+            ),
+            proc_entry(
+                600,
+                1,
+                "python3",
+                Some("python3 -m vllm.entrypoints.api --tp=1 --model org/qwen3-32b"),
+                None,
+                1.0,
+                None,
+            ),
+            proc_entry(
+                700,
+                1,
+                "tritonserver",
+                Some("/opt/tritonserver --port 8000"),
+                None,
+                1.0,
+                None,
+            ),
+        ];
+        let gpu_procs = vec![
+            GpuProcess {
+                pid: 500,
+                gpu_uuid: "GPU-0".to_owned(),
+                gpu_instance: None,
+                used_bytes: None,
+                share: None,
+            },
+            GpuProcess {
+                pid: 600,
+                gpu_uuid: "GPU-1".to_owned(),
+                gpu_instance: None,
+                used_bytes: None,
+                share: None,
+            },
+            GpuProcess {
+                pid: 700,
+                gpu_uuid: "GPU-2".to_owned(),
+                gpu_instance: None,
+                used_bytes: None,
+                share: None,
+            },
+        ];
+        let jobs = group_jobs(&gpus, &ProcessList::Listed(gpu_procs), &host_procs);
+        assert_eq!(jobs.len(), 3);
+        assert_eq!(jobs[0].name, "torchrun run.py");
+        assert_eq!(jobs[1].name, "vllm qwen3-32b");
+        assert_eq!(jobs[2].name, "tritonserver");
+    }
+
+    #[test]
+    fn within_job_outliers_require_three_gpus_and_twelve_point_gap() {
+        let gpus = make_gpus(6);
+        let mut host_with_ranks = vec![
+            proc_entry(
+                1000,
+                1,
+                "torchrun",
+                Some("torchrun train.py"),
+                None,
+                0.1,
+                None,
+            ),
+            proc_entry(2000, 1, "vllm", Some("vllm serve m"), None, 0.1, None),
+        ];
+        let mut gpu_procs = Vec::new();
+        for g in 0..4u32 {
+            host_with_ranks.push(proc_entry(
+                1010 + g,
+                1000,
+                "python",
+                None,
+                Some(g),
+                1.0,
+                None,
+            ));
+            gpu_procs.push(GpuProcess {
+                pid: 1010 + g,
+                gpu_uuid: format!("GPU-{g}"),
+                gpu_instance: None,
+                used_bytes: Some(40 << 30),
+                share: None,
+            });
+        }
+        for g in 4..6u32 {
+            host_with_ranks.push(proc_entry(2010 + g, 2000, "python", None, None, 1.0, None));
+            gpu_procs.push(GpuProcess {
+                pid: 2010 + g,
+                gpu_uuid: format!("GPU-{g}"),
+                gpu_instance: None,
+                used_bytes: Some(40 << 30),
+                share: None,
+            });
+        }
+
+        let mut jobs = group_jobs(&gpus, &ProcessList::Listed(gpu_procs), &host_with_ranks);
+        let medians = HashMap::from([
+            (0, 0.85_f32),
+            (1, 0.84_f32),
+            (2, 0.86_f32),
+            (3, 0.60_f32),
+            (4, 0.90_f32),
+            (5, 0.10_f32),
+        ]);
+
+        let outliers = detect_outliers(&mut jobs, &medians);
+        assert_eq!(outliers, HashSet::from([3]));
+        assert_eq!(jobs[0].outlier_gpus, vec![3]);
+        assert!(jobs[1].outlier_gpus.is_empty());
+
+        // When fewer than 3 GPUs have medians available, no outliers are marked.
+        let sparse = HashMap::from([(0, 0.85_f32), (3, 0.10_f32)]);
+        assert!(detect_outliers(&mut jobs, &sparse).is_empty());
+        assert!(jobs[0].outlier_gpus.is_empty());
+    }
+
+    #[test]
+    fn format_gpu_list_compacts_contiguous_runs() {
+        assert_eq!(format_gpu_list(&[]), "");
+        assert_eq!(format_gpu_list(&[5]), "5");
+        assert_eq!(format_gpu_list(&[6, 7]), "6-7");
+        assert_eq!(format_gpu_list(&[0, 1, 2, 3]), "0-3");
+        assert_eq!(format_gpu_list(&[0, 1, 4, 6, 7, 8]), "0-1,4,6-8");
+    }
+}

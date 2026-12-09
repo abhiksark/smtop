@@ -5,7 +5,7 @@
 //! smtop: a terminal monitor for NVIDIA datacenter GPUs.
 
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{self, Write};
 
 use clap::Parser;
 
@@ -27,13 +27,19 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    run_with(args, &doctor::System, &mut std::io::stdout())
+    run_with(args, &doctor::System, &mut io::stdout(), &mut io::stderr())
 }
 
-/// Runs smtop with `args`, reading the node through `probe` and writing to `out`.
+/// Runs smtop with `args`, reading the node through `probe`, writing results
+/// to `out` and errors to `err`.
 ///
-/// Returns 0 on success and 2 on a usage error.
-pub fn run_with<I, T>(args: I, probe: &dyn doctor::Probe, out: &mut dyn Write) -> u8
+/// Returns 0 on success, 1 when writing to `out` fails and 2 on a usage error.
+pub fn run_with<I, T>(
+    args: I,
+    probe: &dyn doctor::Probe,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
@@ -44,19 +50,21 @@ where
             let code = u8::try_from(e.exit_code()).unwrap_or(2);
             if code == 0 {
                 // Help and version are results, not errors.
-                return write_out(out, &e.render().to_string());
+                return write_out(out, err, &e.render().to_string());
             }
-            eprint!("{}", e.render());
+            // Nowhere left to report a failed write to stderr.
+            let _ = write!(err, "{}", e.render());
             return code;
         }
     };
     match cli.command {
         Some(Command::Doctor) => match doctor::write_report(probe, out) {
             Ok(()) => 0,
-            Err(_) => 1,
+            Err(e) => write_failed(&e, err),
         },
         None => write_out(
             out,
+            err,
             &format!(
                 "smtop {}: the live view is not built yet. Run \"smtop doctor\" for a node report.\n",
                 env!("CARGO_PKG_VERSION")
@@ -65,17 +73,26 @@ where
     }
 }
 
-/// Writes `text` to `out`; returns 0, or 1 if the write fails.
-fn write_out(out: &mut dyn Write, text: &str) -> u8 {
+/// Writes `text` to `out`; returns 0, or [`write_failed`] if the write fails.
+fn write_out(out: &mut dyn Write, err: &mut dyn Write, text: &str) -> u8 {
     match out.write_all(text.as_bytes()) {
         Ok(()) => 0,
-        Err(_) => 1,
+        Err(e) => write_failed(&e, err),
     }
+}
+
+/// Reports a failed write to `out` on `err` and returns 1. A closed pipe
+/// (`smtop doctor | head`) is not reported: the reader left on purpose.
+fn write_failed(e: &io::Error, err: &mut dyn Write) -> u8 {
+    if e.kind() != io::ErrorKind::BrokenPipe {
+        // Nowhere left to report a failed write to stderr.
+        let _ = writeln!(err, "smtop: {e}");
+    }
+    1
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io;
     use std::path::Path;
     use std::time::Duration;
 
@@ -101,22 +118,33 @@ mod tests {
     #[test]
     fn bad_flag_exits_2() {
         assert_eq!(
-            run_with(["smtop", "--bogus"], &NullProbe, &mut Vec::new()),
+            run_with(
+                ["smtop", "--bogus"],
+                &NullProbe,
+                &mut Vec::new(),
+                &mut Vec::new()
+            ),
             2
         );
     }
     #[test]
     fn help_exits_0() {
         assert_eq!(
-            run_with(["smtop", "--help"], &NullProbe, &mut Vec::new()),
+            run_with(
+                ["smtop", "--help"],
+                &NullProbe,
+                &mut Vec::new(),
+                &mut Vec::new()
+            ),
             0
         );
     }
-    struct BrokenPipe;
+    /// A writer whose every write fails with its error kind.
+    struct Failing(io::ErrorKind);
 
-    impl Write for BrokenPipe {
+    impl Write for Failing {
         fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-            Err(io::ErrorKind::BrokenPipe.into())
+            Err(self.0.into())
         }
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
@@ -124,15 +152,54 @@ mod tests {
     }
 
     #[test]
-    fn write_failure_exits_1() {
-        assert_eq!(run_with(["smtop"], &NullProbe, &mut BrokenPipe), 1);
+    fn broken_pipe_exits_1_quietly() {
+        for args in [&["smtop"][..], &["smtop", "doctor"]] {
+            let mut err = Vec::new();
+            assert_eq!(
+                run_with(
+                    args,
+                    &NullProbe,
+                    &mut Failing(io::ErrorKind::BrokenPipe),
+                    &mut err
+                ),
+                1
+            );
+            assert!(err.is_empty(), "{args:?}");
+        }
     }
     #[test]
-    fn doctor_write_failure_exits_1() {
+    fn write_failure_exits_1_with_the_reason() {
+        let kind = io::ErrorKind::StorageFull;
+        for args in [&["smtop"][..], &["smtop", "doctor"]] {
+            let mut err = Vec::new();
+            assert_eq!(run_with(args, &NullProbe, &mut Failing(kind), &mut err), 1);
+            assert_eq!(
+                String::from_utf8(err).unwrap(),
+                format!("smtop: {}\n", io::Error::from(kind))
+            );
+        }
+    }
+    #[test]
+    fn usage_error_survives_a_failed_stderr() {
         assert_eq!(
-            run_with(["smtop", "doctor"], &NullProbe, &mut BrokenPipe),
-            1
+            run_with(
+                ["smtop", "--bogus"],
+                &NullProbe,
+                &mut Vec::new(),
+                &mut Failing(io::ErrorKind::BrokenPipe)
+            ),
+            2
         );
+    }
+    #[test]
+    fn usage_error_goes_to_stderr() {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(
+            run_with(["smtop", "--bogus"], &NullProbe, &mut out, &mut err),
+            2
+        );
+        assert!(out.is_empty());
+        assert!(String::from_utf8(err).unwrap().contains("--bogus"));
     }
     #[test]
     fn test_fakes_answer_errors() {
@@ -141,7 +208,7 @@ mod tests {
         assert!(doctor::Probe::read(&p, Path::new("/")).is_err());
         assert!(doctor::Probe::list(&p, Path::new("/")).is_err());
         assert!(doctor::Probe::http_get(&p, "a", "/", d).is_err());
-        assert!(BrokenPipe.flush().is_ok());
+        assert!(Failing(io::ErrorKind::BrokenPipe).flush().is_ok());
     }
     #[test]
     fn run_reports_usage_errors() {
@@ -150,20 +217,31 @@ mod tests {
     #[test]
     fn version_exits_0() {
         assert_eq!(
-            run_with(["smtop", "--version"], &NullProbe, &mut Vec::new()),
+            run_with(
+                ["smtop", "--version"],
+                &NullProbe,
+                &mut Vec::new(),
+                &mut Vec::new()
+            ),
             0
         );
     }
     #[test]
     fn doctor_writes_to_out() {
         let mut out = Vec::new();
-        assert_eq!(run_with(["smtop", "doctor"], &NullProbe, &mut out), 0);
+        assert_eq!(
+            run_with(["smtop", "doctor"], &NullProbe, &mut out, &mut Vec::new()),
+            0
+        );
         assert!(String::from_utf8(out).unwrap().starts_with("smtop doctor"));
     }
     #[test]
     fn no_args_prints_not_built_yet() {
         let mut out = Vec::new();
-        assert_eq!(run_with(["smtop"], &NullProbe, &mut out), 0);
+        assert_eq!(
+            run_with(["smtop"], &NullProbe, &mut out, &mut Vec::new()),
+            0
+        );
         assert!(String::from_utf8(out).unwrap().contains("smtop doctor"));
     }
 }

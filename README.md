@@ -4,42 +4,87 @@
 
 # smtop
 
-A terminal monitor for NVIDIA datacenter GPUs (A100, H100, B200) that will show how much of each chip is doing work, not only whether it is busy.
+A terminal monitor for NVIDIA datacenter GPUs (A100, H100, B200) that shows how much of each chip is doing work, not only whether it is busy.
 
 ## Why smtop
 
-The "GPU utilization" figure reported by `nvidia-smi` and `nvtop` says only that a kernel was running during the sample period. It does not say how much of the GPU did useful work, so a node can report 100% utilization while most of its streaming multiprocessors sit idle.
+The "GPU utilization" figure reported by `nvidia-smi` and `nvtop` says only that at least one kernel ran during the sample period. It does not say how much of the GPU did useful work, so a node can report 100% utilization while most of its streaming multiprocessors or tensor cores sit idle.
 
-smtop is built to read the profiling counters exposed by NVIDIA DCGM, together with NVML:
+smtop reads the profiling counters exposed by NVIDIA DCGM 4 together with NVML and Linux `/proc` and `/sys`:
 
 - SM active and SM occupancy
-- tensor-core activity
-- DRAM bandwidth
-- PCIe and NVLink traffic
+- tensor-core activity (aggregate and per-pipe HMMA, IMMA, DFMA, FP8+)
+- HBM (DRAM) bandwidth utilization
+- PCIe, NVLink (aggregate and per-link throughput and error rates), and host InfiniBand/Ethernet NIC traffic
+- clocks, throttle reasons, power, temperatures, ECC, row remaps, and XID events
 
-It will show them per GPU, per MIG slice and per process in a btop-style terminal interface, so an engineer on a training or inference node can see at a glance whether the GPUs are doing real work. A planned `--demo` mode will run the interface without a GPU.
+It presents 10 minutes of rolling history per GPU, per MIG slice, and per grouped multi-rank job (such as `torchrun` or `vLLM`), alongside plain-language bottleneck hints backed by 10-second medians, within-job straggler markers (`◆`), and rolling alerts.
 
-## Status
+## Usage
 
-smtop is pre-alpha. Only `smtop doctor` works today: it prints a report about the node (GPUs, driver, DCGM, exporters) for the developers. The monitoring interface is not released yet.
+Monitor the local GPU node (1-second default interval):
+
+```sh
+smtop
+smtop --interval 0.5 --colors metric
+```
+
+Try the interface without NVIDIA hardware or DCGM using synthetic workloads:
+
+```sh
+smtop --demo
+smtop --demo infer --gpus 8 --mig
+```
+
+Print a diagnostic node report for bug reports:
+
+```sh
+smtop doctor
+```
+
+If you run `smtop doctor` to report a problem, check the output before sharing it: the report lists the command lines of GPU processes.
+
+### Flags
+
+| Flag | Description |
+|---|---|
+| `--interval <SECONDS>` | Seconds between samples, from `0.1` to `60` (default `1.0`). |
+| `--colors <SCHEME>` | Value-to-color mapping: `metric` (default, one hue per subsystem), `heat` (cool-to-hot load gradient), or `state` (neutral bars with warnings and errors highlighted). |
+| `--demo [train\|infer]` | Run on deterministic synthetic data (`train` default, or `infer`). |
+| `--gpus <1..8>` | Number of simulated GPUs in `--demo` mode (default `8`). |
+| `--mig` | Simulate MIG slices on GPUs 0 and 1 in `--demo` mode. |
+
+### Views and keys
+
+| Key / Mouse | Action |
+|---|---|
+| `1` – `4` (or click tab) | Switch to **Overview**, **Timeline**, **Links**, or **Processes**. |
+| `↑` `↓` or `k` `j` (or scroll) | Select a GPU (job-level graphs and notes follow the selected GPU's job). |
+| `Enter` (or double-click row) | Open **GPU detail** (braille history graphs, clocks and throttle reasons, compute pipes, health). |
+| `Esc` | Go back in the view stack. |
+| `?` | Toggle **Why**, showing the matched rule and 10-second median numbers behind the selected GPU's hint. |
+| `a` (or click `+N more`) | Toggle **Alerts**, listing active and 60-second retained alerts in full sentences. |
+| `m` (or click Timeline metric) | Cycle the **Timeline** heat-strip metric (`SM active`, `Tensor`, `HBM bw`, `NVLink`, `Power`). |
+| `Space` | Pause the display while background sampling continues; unpausing jumps to the latest sample. |
+| `c` | Cycle the color scheme (`metric` → `heat` → `state`). |
+| `p` | Release or retake DCGM GPU profiling counters so Nsight Compute or Nsight Systems can profile without closing smtop. |
+| `q` or `Ctrl-C` | Quit and clean up DCGM watches and groups. |
 
 ## Requirements
 
 - Linux on x86_64 with glibc 2.28 or newer
-- An NVIDIA driver
-- DCGM 4, with its host engine running
+- For live monitoring: an NVIDIA driver and DCGM 4 (`libdcgm.so.4`), with its host engine running (`sudo systemctl start nvidia-dcgm`)
+- `--demo` runs anywhere on Linux without an NVIDIA driver or DCGM
 
 ## Install
 
-Each release on [GitHub Releases](https://github.com/abhiksark/smtop/releases) has an archive named `smtop-<tag>-x86_64-unknown-linux-gnu.tar.gz`, where `<tag>` is the release tag, for example `v0.1.0-alpha.1`.
+Each release on [GitHub Releases](https://github.com/abhiksark/smtop/releases) provides an archive named `smtop-<tag>-x86_64-unknown-linux-gnu.tar.gz`, where `<tag>` is the release tag, for example `v0.1.0-alpha.1`.
 
 1. Download the archive and its `.sha256` file from the latest release.
 2. Verify the archive: `sha256sum -c smtop-<tag>-x86_64-unknown-linux-gnu.tar.gz.sha256`
 3. Unpack it: `tar xzf smtop-<tag>-x86_64-unknown-linux-gnu.tar.gz`
 4. Enter its directory: `cd smtop-<tag>-x86_64-unknown-linux-gnu`
-5. Run the node report: `./smtop doctor`
-
-If you run `smtop doctor` to report a problem, check the output before sharing it. The report lists the command lines of GPU processes.
+5. Run `./smtop` on a GPU node, `./smtop --demo` without a GPU, or `./smtop doctor` for a node report.
 
 ## Contributing
 

@@ -1,12 +1,12 @@
 // xtask/src/headers.rs
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: 2026 The smtop authors
 
 //! The file header check.
 
 use std::path::Path;
 
-const LICENSE: &str = "MIT OR Apache-2.0";
+const LICENSE: &str = "Apache-2.0";
 const COPYRIGHT: &str = "2026 The smtop authors";
 const EXTENSIONS: [&str; 5] = ["rs", "toml", "md", "yml", "yaml"];
 
@@ -115,7 +115,7 @@ pub fn run(root: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    const RUST: &str = "// src/cli.rs\n// SPDX-License-Identifier: MIT OR Apache-2.0\n// SPDX-FileCopyrightText: 2026 The smtop authors\n\nuse x;";
+    const RUST: &str = "// src/cli.rs\n// SPDX-License-Identifier: Apache-2.0\n// SPDX-FileCopyrightText: 2026 The smtop authors\n\nuse x;";
 
     #[test]
     fn accepts_rust_header() {
@@ -136,7 +136,7 @@ mod tests {
 
     #[test]
     fn rejects_wrong_license_and_copyright() {
-        let c = RUST.replace("MIT OR Apache-2.0", "GPL-3.0");
+        let c = RUST.replace("Apache-2.0", "GPL-3.0");
         assert!(check("src/cli.rs", &c).is_err());
         let c = RUST.replace("2026 The smtop authors", "2025 Someone");
         assert!(check("src/cli.rs", &c).is_err());
@@ -144,10 +144,10 @@ mod tests {
 
     #[test]
     fn markdown_and_toml_syntax() {
-        let md = "<!-- README.md -->\n<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->\n<!-- SPDX-FileCopyrightText: 2026 The smtop authors -->\n\n# T";
+        let md = "<!-- README.md -->\n<!-- SPDX-License-Identifier: Apache-2.0 -->\n<!-- SPDX-FileCopyrightText: 2026 The smtop authors -->\n\n# T";
         assert!(check("README.md", md).is_ok());
         assert!(check("README.md", RUST).is_err());
-        let toml = "# Cargo.toml\n# SPDX-License-Identifier: MIT OR Apache-2.0\n# SPDX-FileCopyrightText: 2026 The smtop authors\n";
+        let toml = "# Cargo.toml\n# SPDX-License-Identifier: Apache-2.0\n# SPDX-FileCopyrightText: 2026 The smtop authors\n";
         assert!(check("Cargo.toml", toml).is_ok());
         assert!(check("Cargo.toml", RUST).is_err());
         let yml = toml.replace("Cargo.toml", ".github/workflows/ci.yml");
@@ -158,9 +158,9 @@ mod tests {
 
     #[test]
     fn code_of_conduct_uses_cc_by() {
-        let mit = "<!-- CODE_OF_CONDUCT.md -->\n<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->\n<!-- SPDX-FileCopyrightText: 2026 The smtop authors -->\n";
-        let cc = mit.replace("MIT OR Apache-2.0", "CC-BY-4.0");
-        assert!(check("CODE_OF_CONDUCT.md", mit).is_err());
+        let apache = "<!-- CODE_OF_CONDUCT.md -->\n<!-- SPDX-License-Identifier: Apache-2.0 -->\n<!-- SPDX-FileCopyrightText: 2026 The smtop authors -->\n";
+        let cc = apache.replace("Apache-2.0", "CC-BY-4.0");
+        assert!(check("CODE_OF_CONDUCT.md", apache).is_err());
         assert!(check("CODE_OF_CONDUCT.md", &cc).is_ok());
     }
 
@@ -179,8 +179,7 @@ mod tests {
         assert!(in_scope("a/b.yaml") && in_scope("Cargo.toml") && in_scope("README.md"));
         assert!(
             !in_scope("Cargo.lock")
-                && !in_scope("LICENSE-MIT")
-                && !in_scope("LICENSE-APACHE")
+                && !in_scope("LICENSE")
                 && !in_scope("vendor/dcgm/dcgm_agent.h")
                 && !in_scope("vendor/x.rs")
                 && !in_scope("x.json")

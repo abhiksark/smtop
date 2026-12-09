@@ -1,5 +1,5 @@
 <!-- CONTRIBUTING.md -->
-<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
 <!-- SPDX-FileCopyrightText: 2026 The smtop authors -->
 
 # Contributing to smtop
@@ -30,7 +30,7 @@ It runs formatting, clippy, tests, documentation, `cargo deny`, the file header 
 
 ## Code rules
 
-- Every Rust, TOML, Markdown and YAML file, and `.gitignore`, starts with a three-line header: the repository-relative path, `SPDX-License-Identifier: MIT OR Apache-2.0`, and `SPDX-FileCopyrightText: 2026 The smtop authors`, in the file's own comment syntax. `cargo xtask headers` enforces it.
+- Every Rust, TOML, Markdown and YAML file, and `.gitignore`, starts with a three-line header: the repository-relative path, `SPDX-License-Identifier: Apache-2.0`, and `SPDX-FileCopyrightText: 2026 The smtop authors`, in the file's own comment syntax. `cargo xtask headers` enforces it.
 - Lints are set workspace-wide. Clippy `pedantic` is on, and CI runs clippy with `-D warnings`.
 - `unsafe` code is allowed only in `src/source/dcgm/` and, if needed, in `src/source/nvml/`. Every `unsafe` block carries a `// SAFETY:` comment. Everywhere else `unsafe` code is denied.
 - Library code does not call `unwrap()` or `expect()`. Tests may.

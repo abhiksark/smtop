@@ -1,5 +1,5 @@
 // xtask/src/coverage.rs
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: 2026 The smtop authors
 
 //! Coverage thresholds read from `cargo llvm-cov --json --summary-only`.

@@ -1,5 +1,5 @@
 // src/lib.rs
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: 2026 The smtop authors
 
 //! smtop: a terminal monitor for NVIDIA datacenter GPUs.

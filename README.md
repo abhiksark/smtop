@@ -1,5 +1,5 @@
 <!-- README.md -->
-<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
 <!-- SPDX-FileCopyrightText: 2026 The smtop authors -->
 
 # smtop
@@ -47,9 +47,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Security reports go through the process 
 
 ## License
 
-smtop is dual-licensed under either of
-
-- [MIT license](LICENSE-MIT)
-- [Apache License, Version 2.0](LICENSE-APACHE)
-
-at your option. Unless you state otherwise, any contribution you submit for inclusion in smtop is licensed as above, without additional terms or conditions.
+smtop is licensed under the [Apache License, Version 2.0](LICENSE). Unless you state otherwise, any contribution you submit for inclusion in smtop is licensed under the same terms, without additional terms or conditions.

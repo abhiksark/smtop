@@ -1,5 +1,5 @@
 # Cargo.toml
-# SPDX-License-Identifier: MIT OR Apache-2.0
+# SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 The smtop authors
 
 [workspace]
@@ -21,7 +21,7 @@ edition = "2024"
 rust-version = "1.88"
 description = "Terminal monitor for NVIDIA datacenter GPUs, built on DCGM profiling counters"
 repository = "https://github.com/abhiksark/smtop"
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
 publish = false
 
 [lints]

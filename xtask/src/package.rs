@@ -1,5 +1,5 @@
 // xtask/src/package.rs
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: 2026 The smtop authors
 
 //! Reproducible release archives.
@@ -13,7 +13,7 @@ use flate2::{Compression, GzBuilder};
 use sha2::{Digest, Sha256};
 
 const TARGET: &str = "x86_64-unknown-linux-gnu";
-const EXTRAS: [&str; 3] = ["LICENSE-MIT", "LICENSE-APACHE", "README.md"];
+const EXTRAS: [&str; 2] = ["LICENSE", "README.md"];
 
 /// Parses the `SOURCE_DATE_EPOCH` value.
 ///
@@ -140,7 +140,7 @@ pub fn build(
     Ok(archive)
 }
 
-/// Packages `binary` with the licence files and README found in `root`.
+/// Packages `binary` with the licence and README found in `root`.
 ///
 /// `tag` must be `v` followed by the package version in `root/Cargo.toml`.
 ///
@@ -180,7 +180,7 @@ mod tests {
 
     fn inputs(dir: &Path) -> (PathBuf, PathBuf) {
         let bin = dir.join("smtop");
-        let lic = dir.join("LICENSE-MIT");
+        let lic = dir.join("LICENSE");
         fs::write(&bin, b"\x7fELF fake").unwrap();
         fs::write(&lic, b"license").unwrap();
         (bin, lic)
@@ -244,7 +244,7 @@ mod tests {
                     0
                 ),
                 (
-                    "smtop-v1-x86_64-unknown-linux-gnu/LICENSE-MIT".to_owned(),
+                    "smtop-v1-x86_64-unknown-linux-gnu/LICENSE".to_owned(),
                     0o644,
                     42,
                     0,
@@ -307,7 +307,7 @@ mod tests {
         let src = temp("run-tag");
         let (bin, _) = inputs(&src);
         manifest(&src, "1.0.0");
-        for f in ["LICENSE-MIT", "LICENSE-APACHE", "README.md"] {
+        for f in EXTRAS {
             fs::write(src.join(f), f).unwrap();
         }
         let out = temp("run-tag-out");
@@ -335,7 +335,7 @@ mod tests {
         manifest(&src, "1.0.0");
         let out = temp("run-out");
         let err = run(&bin, "v1.0.0", &out, Some("1"), &src).unwrap_err();
-        assert!(err.contains("LICENSE-APACHE") || err.contains("README.md"));
+        assert!(err.contains("LICENSE") || err.contains("README.md"));
     }
 
     #[test]
@@ -343,7 +343,7 @@ mod tests {
         let src = temp("run2");
         let (bin, _) = inputs(&src);
         manifest(&src, "1.0.0");
-        for f in ["LICENSE-MIT", "LICENSE-APACHE", "README.md"] {
+        for f in EXTRAS {
             fs::write(src.join(f), f).unwrap();
         }
         let out = temp("run2-out");

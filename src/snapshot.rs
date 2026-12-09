@@ -219,7 +219,8 @@ pub struct Health {
 pub struct Capacity {
     /// Number of active `NVLink` links.
     pub nvlink_active_links: Option<u32>,
-    /// Speed of one `NVLink` link in Mbps.
+    /// Per-link `NVLink` speed in MB/s (megabytes per second), as reported by
+    /// `NVML_FI_DEV_NVLINK_SPEED_MBPS_COMMON` and `nvidia-smi nvlink -s`.
     pub nvlink_link_speed_mbps: Option<u32>,
     /// Memory bus width in bits.
     pub mem_bus_width_bits: Option<u32>,

@@ -13,6 +13,8 @@ use crate::source::SourceError;
 
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod api;
+mod fields;
+mod reader;
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[allow(
     non_camel_case_types,
@@ -28,23 +30,9 @@ mod sys;
 mod value;
 
 pub(crate) use api::check;
+use fields::{FI_DEV_GPU_UTIL, FI_DEV_NAME, FI_PROF_SM_ACTIVE};
+pub use reader::DcgmReader;
 use value::{FieldReading, Value};
-
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "DCGM field IDs fit in u16, which dcgmFieldGroupCreate takes"
-)]
-const FI_DEV_NAME: u16 = sys::DCGM_FI_DEV_NAME as u16;
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "DCGM field IDs fit in u16, which dcgmFieldGroupCreate takes"
-)]
-const FI_DEV_GPU_UTIL: u16 = sys::DCGM_FI_DEV_GPU_UTIL as u16;
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "DCGM field IDs fit in u16, which dcgmFieldGroupCreate takes"
-)]
-const FI_PROF_SM_ACTIVE: u16 = sys::DCGM_FI_PROF_SM_ACTIVE as u16;
 
 /// Fields watched by [`check`] to verify device metadata, utilization and profiling.
 pub(crate) const CHECK_FIELDS: [u16; 3] = [FI_DEV_NAME, FI_DEV_GPU_UTIL, FI_PROF_SM_ACTIVE];
@@ -130,6 +118,149 @@ pub(crate) fn check_report(
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
+#[allow(dead_code)]
+pub(crate) mod test_support {
+    use std::collections::{HashSet, VecDeque};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use crate::source::SourceError;
+
+    use super::reader::{DcgmBackend, GroupHandle, MigInstanceInfo, SessionBackend, WatchHandle};
+    use super::sys;
+    use super::value::{FieldReading, Value};
+
+    /// Serializes `#[ignore]` live `DCGM` tests that inspect process-wide `dcgmi group -l` state.
+    pub(crate) static LIVE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    pub(crate) fn fe_gpu_str(gpu: u32, field: u16, s: &str) -> FieldReading {
+        FieldReading {
+            entity_group: sys::DCGM_FE_GPU,
+            gpu,
+            field,
+            value: Value::Str(s.to_owned()),
+        }
+    }
+
+    pub(crate) fn fe_gpu_int(gpu: u32, field: u16, v: i64) -> FieldReading {
+        FieldReading {
+            entity_group: sys::DCGM_FE_GPU,
+            gpu,
+            field,
+            value: Value::Int(v),
+        }
+    }
+
+    pub(crate) fn fe_gpu_float(gpu: u32, field: u16, v: f64) -> FieldReading {
+        FieldReading {
+            entity_group: sys::DCGM_FE_GPU,
+            gpu,
+            field,
+            value: Value::Float(v),
+        }
+    }
+
+    pub(crate) type BatchQueue = VecDeque<Result<Vec<FieldReading>, String>>;
+
+    pub(crate) struct FakeSessionConfig {
+        pub gpus: Vec<u32>,
+        pub supported_prof: HashSet<u16>,
+        pub core_batches: BatchQueue,
+        pub prof_batches: BatchQueue,
+    }
+
+    struct SimpleWatch(Mutex<BatchQueue>);
+
+    impl WatchHandle for SimpleWatch {
+        fn latest(&self) -> Result<Vec<FieldReading>, SourceError> {
+            let mut q = self.0.lock().unwrap();
+            match q.pop_front() {
+                Some(Ok(v)) => {
+                    if q.is_empty() {
+                        q.push_back(Ok(v.clone()));
+                    }
+                    Ok(v)
+                }
+                Some(Err(e)) => Err(SourceError::Other(e)),
+                None => Ok(Vec::new()),
+            }
+        }
+    }
+
+    struct SimpleGroup {
+        core_batches: Mutex<Option<BatchQueue>>,
+        prof_batches: Mutex<BatchQueue>,
+    }
+
+    impl GroupHandle for SimpleGroup {
+        fn watch(
+            &self,
+            fields: &[u16],
+            _every: Duration,
+            _keep: Duration,
+        ) -> Result<Box<dyn WatchHandle>, SourceError> {
+            if fields.first().copied().unwrap_or(0) >= 1000 {
+                let q = self.prof_batches.lock().unwrap().clone();
+                Ok(Box::new(SimpleWatch(Mutex::new(q))))
+            } else if let Some(core) = self.core_batches.lock().unwrap().take() {
+                Ok(Box::new(SimpleWatch(Mutex::new(core))))
+            } else {
+                Ok(Box::new(SimpleWatch(Mutex::new(VecDeque::new()))))
+            }
+        }
+    }
+
+    struct SimpleSession(FakeSessionConfig);
+
+    impl SessionBackend for SimpleSession {
+        fn gpu_ids(&self) -> Result<Vec<u32>, SourceError> {
+            Ok(self.0.gpus.clone())
+        }
+
+        fn supported_prof_fields(&self, _gpus: &[u32]) -> Result<HashSet<u16>, SourceError> {
+            Ok(self.0.supported_prof.clone())
+        }
+
+        fn mig_gpu_instances(&self) -> Result<Vec<MigInstanceInfo>, SourceError> {
+            Ok(Vec::new())
+        }
+
+        fn create_gpu_group(&self, _gpus: &[u32]) -> Result<Box<dyn GroupHandle>, SourceError> {
+            Ok(Box::new(SimpleGroup {
+                core_batches: Mutex::new(Some(self.0.core_batches.clone())),
+                prof_batches: Mutex::new(self.0.prof_batches.clone()),
+            }))
+        }
+
+        fn create_mig_group(
+            &self,
+            _instance_entity_ids: &[u32],
+        ) -> Result<Box<dyn GroupHandle>, SourceError> {
+            Err(SourceError::Other("no mig".into()))
+        }
+    }
+
+    pub(crate) struct FakeDcgmBackend(Mutex<VecDeque<Result<FakeSessionConfig, SourceError>>>);
+
+    impl FakeDcgmBackend {
+        pub(crate) fn new(sessions: VecDeque<Result<FakeSessionConfig, SourceError>>) -> Self {
+            Self(Mutex::new(sessions))
+        }
+    }
+
+    impl DcgmBackend for FakeDcgmBackend {
+        fn connect(&self) -> Result<Box<dyn SessionBackend>, SourceError> {
+            match self.0.lock().unwrap().pop_front() {
+                Some(Ok(cfg)) => Ok(Box::new(SimpleSession(cfg))),
+                Some(Err(e)) => Err(e),
+                None => Err(SourceError::HostEngineUnreachable),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
@@ -156,6 +287,7 @@ mod tests {
 
     fn reading(gpu: u32, field: u32, val: Value) -> FieldReading {
         FieldReading {
+            entity_group: sys::DCGM_FE_GPU,
             gpu,
             field: u16::try_from(field).unwrap(),
             value: val,

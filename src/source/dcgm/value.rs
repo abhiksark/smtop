@@ -54,9 +54,10 @@ impl fmt::Display for Value {
     }
 }
 
-/// One decoded reading for a `(gpu, field)` pair.
+/// One decoded reading for an `(entity_group, gpu, field)` triple.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FieldReading {
+    pub entity_group: u32,
     pub gpu: u32,
     pub field: u16,
     pub value: Value,
@@ -66,6 +67,7 @@ pub(crate) struct FieldReading {
 pub(crate) fn decode(v: &sys::dcgmFieldValue_v2) -> FieldReading {
     let value = decode_value(v);
     FieldReading {
+        entity_group: v.entityGroupId,
         gpu: v.entityId,
         field: v.fieldId,
         value,
@@ -126,6 +128,9 @@ fn decode_string(raw: &[c_char; 256]) -> Value {
     match &bytes[..len] {
         STR_NOT_SUPPORTED => Value::Unsupported,
         STR_BLANK | STR_NOT_FOUND | STR_NOT_PERMISSIONED => Value::Blank,
+        slice if slice.len() >= 6 && slice.starts_with(b"<<<") && slice.ends_with(b">>>") => {
+            Value::Blank
+        }
         slice => Value::Str(String::from_utf8_lossy(slice).into_owned()),
     }
 }
@@ -247,6 +252,30 @@ mod tests {
             put_bytes(unsafe { &mut r.value.str_ }, sys::DCGM_STR_NOT_SUPPORTED);
         });
         assert_eq!(decode(&unsup).value, Value::Unsupported);
+
+        for extra_sentinel in [
+            &b"<<<STALE>>>\0"[..],
+            &b"<<<UNKNOWN>>>\0"[..],
+            &b"<<<>>>\0"[..],
+        ] {
+            let rec = record(sys::DCGM_ST_OK, sys::DCGM_FT_STRING, |r| {
+                // SAFETY: `r.value` starts zeroed and `fieldType` is `DCGM_FT_STRING`.
+                put_bytes(unsafe { &mut r.value.str_ }, extra_sentinel);
+            });
+            assert_eq!(decode(&rec).value, Value::Blank);
+        }
+
+        for normal in [
+            &b"<<<>>\0"[..],
+            &b"<<<unclosed\0"[..],
+            &b"unopened>>>\0"[..],
+        ] {
+            let rec = record(sys::DCGM_ST_OK, sys::DCGM_FT_STRING, |r| {
+                // SAFETY: `r.value` starts zeroed and `fieldType` is `DCGM_FT_STRING`.
+                put_bytes(unsafe { &mut r.value.str_ }, normal);
+            });
+            assert!(matches!(decode(&rec).value, Value::Str(_)));
+        }
     }
 
     #[test]
@@ -299,9 +328,10 @@ mod tests {
     }
 
     #[test]
-    fn reading_carries_gpu_and_field() {
+    fn reading_carries_entity_group_gpu_and_field() {
         let field = u16::try_from(sys::DCGM_FI_PROF_SM_ACTIVE).unwrap();
         let rec = record(sys::DCGM_ST_OK, sys::DCGM_FT_DOUBLE, |r| {
+            r.entityGroupId = sys::DCGM_FE_GPU_I;
             r.entityId = 3;
             r.fieldId = field;
             r.value.dbl = 0.25;
@@ -309,6 +339,7 @@ mod tests {
         assert_eq!(
             decode(&rec),
             FieldReading {
+                entity_group: sys::DCGM_FE_GPU_I,
                 gpu: 3,
                 field: 1002,
                 value: Value::Float(0.25),

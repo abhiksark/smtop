@@ -14,6 +14,9 @@ pub mod procs;
 pub mod timeline;
 pub mod why;
 
+#[cfg(test)]
+mod sweep;
+
 use ratatui::text::Line;
 
 use crate::layout::{ViewId, body_height, is_too_small};

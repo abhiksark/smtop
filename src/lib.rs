@@ -4,8 +4,8 @@
 
 //! smtop: a terminal monitor for NVIDIA datacenter GPUs.
 
-// Lets test modules opt out of the coverage measurement (see CONTRIBUTING.md).
-#![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
+// Lets test modules and the FFI bindings/call layer opt out of coverage (see CONTRIBUTING.md).
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
 use std::ffi::OsString;
 use std::io::{self, Write};

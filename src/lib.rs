@@ -36,7 +36,8 @@ where
 /// Runs smtop with `args`, reading the node through `probe`, writing results
 /// to `out` and errors to `err`.
 ///
-/// Returns 0 on success, 1 when writing to `out` fails and 2 on a usage error.
+/// Returns 0 on success, 1 on runtime `I/O` failure, and 2 on a usage or
+/// startup `DCGM` error.
 pub fn run_with<I, T>(
     args: I,
     probe: &dyn doctor::Probe,
@@ -46,6 +47,23 @@ pub fn run_with<I, T>(
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
+{
+    run_with_tui(args, probe, out, err, app::run_tui)
+}
+
+/// Runs smtop with `args` using an injected `tui` runner so tests can exercise
+/// interactive startup and runtime failures without a controlling `TTY`.
+pub fn run_with_tui<I, T, F>(
+    args: I,
+    probe: &dyn doctor::Probe,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    tui: F,
+) -> u8
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+    F: FnOnce(&Cli) -> Result<(), app::AppError>,
 {
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
@@ -65,14 +83,15 @@ where
             Ok(()) => 0,
             Err(e) => write_failed(&e, err),
         },
-        None => write_out(
-            out,
-            err,
-            &format!(
-                "smtop {}: the live view is not built yet. Run \"smtop doctor\" for a node report.\n",
-                env!("CARGO_PKG_VERSION")
-            ),
-        ),
+        None => match tui(&cli) {
+            Ok(()) => 0,
+            Err(app::AppError::Source(e)) => {
+                // Nowhere left to report a failed write to stderr.
+                let _ = writeln!(err, "{e}");
+                2
+            }
+            Err(app::AppError::Io(e)) => write_failed(&e, err),
+        },
     }
 }
 
@@ -157,7 +176,7 @@ mod tests {
 
     #[test]
     fn broken_pipe_exits_1_quietly() {
-        for args in [&["smtop"][..], &["smtop", "doctor"]] {
+        for args in [&["smtop", "--help"][..], &["smtop", "doctor"]] {
             let mut err = Vec::new();
             assert_eq!(
                 run_with(
@@ -170,11 +189,19 @@ mod tests {
             );
             assert!(err.is_empty(), "{args:?}");
         }
+        let mut tui_err = Vec::new();
+        assert_eq!(
+            run_with_tui(["smtop"], &NullProbe, &mut Vec::new(), &mut tui_err, |_| {
+                Err(app::AppError::Io(io::ErrorKind::BrokenPipe.into()))
+            }),
+            1
+        );
+        assert!(tui_err.is_empty());
     }
     #[test]
     fn write_failure_exits_1_with_the_reason() {
         let kind = io::ErrorKind::StorageFull;
-        for args in [&["smtop"][..], &["smtop", "doctor"]] {
+        for args in [&["smtop", "--help"][..], &["smtop", "doctor"]] {
             let mut err = Vec::new();
             assert_eq!(run_with(args, &NullProbe, &mut Failing(kind), &mut err), 1);
             assert_eq!(
@@ -231,12 +258,111 @@ mod tests {
         assert!(String::from_utf8(out).unwrap().starts_with("smtop doctor"));
     }
     #[test]
-    fn no_args_prints_not_built_yet() {
-        let mut out = Vec::new();
+    fn startup_dcgm_errors_write_actionable_messages_and_exit_2() {
+        let mut err_missing = Vec::new();
         assert_eq!(
-            run_with(["smtop"], &NullProbe, &mut out, &mut Vec::new()),
-            0
+            run_with_tui(
+                ["smtop"],
+                &NullProbe,
+                &mut Vec::new(),
+                &mut err_missing,
+                |_| Err(app::AppError::Source(source::SourceError::DcgmMissing))
+            ),
+            2
         );
-        assert!(String::from_utf8(out).unwrap().contains("smtop doctor"));
+        assert_eq!(
+            String::from_utf8(err_missing).unwrap(),
+            format!("{}\n", source::SourceError::DcgmMissing)
+        );
+
+        let mut err_unreachable = Vec::new();
+        assert_eq!(
+            run_with_tui(
+                ["smtop"],
+                &NullProbe,
+                &mut Vec::new(),
+                &mut err_unreachable,
+                |_| {
+                    Err(app::AppError::Source(
+                        source::SourceError::HostEngineUnreachable,
+                    ))
+                }
+            ),
+            2
+        );
+        assert_eq!(
+            String::from_utf8(err_unreachable).unwrap(),
+            format!("{}\n", source::SourceError::HostEngineUnreachable)
+        );
+    }
+    #[test]
+    fn runtime_tui_io_error_writes_reason_and_exits_1() {
+        let mut err = Vec::new();
+        let kind = io::ErrorKind::StorageFull;
+        assert_eq!(
+            run_with_tui(["smtop"], &NullProbe, &mut Vec::new(), &mut err, |_| {
+                Err(app::AppError::Io(kind.into()))
+            }),
+            1
+        );
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            format!("smtop: {}\n", io::Error::from(kind))
+        );
+    }
+    #[test]
+    fn demo_headless_one_frame_smoke_exits_0() {
+        use crossterm::event::{
+            Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers,
+        };
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use std::sync::atomic::AtomicBool;
+
+        struct QuitImmediately;
+        impl app::EventSource for QuitImmediately {
+            fn poll(&mut self, _: Duration) -> io::Result<bool> {
+                Ok(true)
+            }
+            fn read(&mut self) -> io::Result<Event> {
+                Ok(Event::Key(KeyEvent {
+                    code: KeyCode::Char('q'),
+                    modifiers: KeyModifiers::NONE,
+                    kind: KeyEventKind::Press,
+                    state: KeyEventState::NONE,
+                }))
+            }
+        }
+
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_with_tui(
+            ["smtop", "--demo", "train", "--gpus", "4"],
+            &NullProbe,
+            &mut out,
+            &mut err,
+            |cli| {
+                let (mut app_state, src) = app::prepare_session(cli)?;
+                let mut terminal = Terminal::new(TestBackend::new(120, 36))
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                let mut sampler = app::Sampler::spawn(src, Duration::from_secs_f64(cli.interval));
+                let shutdown = AtomicBool::new(false);
+                let mut events = QuitImmediately;
+                let mut clock = || "12:00:00".to_owned();
+                app::run_event_loop(
+                    &mut terminal,
+                    &mut app_state,
+                    &mut sampler,
+                    &mut events,
+                    &shutdown,
+                    &mut clock,
+                    Duration::from_millis(5),
+                )?;
+                assert_eq!(app_state.last_frame().lines.len(), 36);
+                Ok(())
+            },
+        );
+        assert_eq!(code, 0);
+        assert!(out.is_empty());
+        assert!(err.is_empty());
     }
 }

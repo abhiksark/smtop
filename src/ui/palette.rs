@@ -29,23 +29,23 @@ const CUBE_LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
 /// How the `UI` maps values to colors.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum ColorScheme {
-    /// Color by load, from cool to hot.
-    #[default]
-    Heat,
     /// Color by metric, one hue per counter.
+    #[default]
     Metric,
+    /// Color by load, from cool to hot.
+    Heat,
     /// Color by state: healthy, warning, critical.
     State,
 }
 
 impl ColorScheme {
-    /// Cycles to the next color scheme (`Heat` -> `Metric` -> `State` -> `Heat`).
+    /// Cycles to the next color scheme (`Metric` -> `Heat` -> `State` -> `Metric`).
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
-            Self::Heat => Self::Metric,
-            Self::Metric => Self::State,
-            Self::State => Self::Heat,
+            Self::Metric => Self::Heat,
+            Self::Heat => Self::State,
+            Self::State => Self::Metric,
         }
     }
 }
@@ -420,10 +420,10 @@ mod tests {
 
     #[test]
     fn color_scheme_cycles_in_order() {
-        assert_eq!(ColorScheme::default(), ColorScheme::Heat);
-        assert_eq!(ColorScheme::Heat.next(), ColorScheme::Metric);
-        assert_eq!(ColorScheme::Metric.next(), ColorScheme::State);
-        assert_eq!(ColorScheme::State.next(), ColorScheme::Heat);
+        assert_eq!(ColorScheme::default(), ColorScheme::Metric);
+        assert_eq!(ColorScheme::Metric.next(), ColorScheme::Heat);
+        assert_eq!(ColorScheme::Heat.next(), ColorScheme::State);
+        assert_eq!(ColorScheme::State.next(), ColorScheme::Metric);
     }
 
     #[test]

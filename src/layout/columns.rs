@@ -419,6 +419,41 @@ const LINKS_COLS: &[ColumnDef<LinksCol>] = &[
     },
 ];
 
+const LINKS_COLS_NO_NVLINK: &[ColumnDef<LinksCol>] = &[
+    ColumnDef {
+        id: LinksCol::Gpu,
+        order: 0,
+        priority: 0,
+        steps: &[6],
+        flex: false,
+        optional: false,
+    },
+    ColumnDef {
+        id: LinksCol::Pcie,
+        order: 3,
+        priority: 4,
+        steps: &[12],
+        flex: false,
+        optional: false,
+    },
+    ColumnDef {
+        id: LinksCol::Nic,
+        order: 4,
+        priority: 5,
+        steps: &[20],
+        flex: false,
+        optional: false,
+    },
+    ColumnDef {
+        id: LinksCol::Errors,
+        order: 5,
+        priority: 3,
+        steps: &[5, 20],
+        flex: false,
+        optional: false,
+    },
+];
+
 const PROC_COLS: &[ColumnDef<ProcCol>] = &[
     ColumnDef {
         id: ProcCol::Pid,
@@ -589,10 +624,15 @@ pub const fn overview_columns(multi_gpu: bool) -> &'static [ColumnDef<OverviewCo
     }
 }
 
-/// Returns the links view column schema.
+/// Returns the links view column schema, omitting [`LinksCol::Tx`] and [`LinksCol::Rx`]
+/// when `!has_nvlink` (single `GPU` or `PCIe`-only cards).
 #[must_use]
-pub const fn links_columns() -> &'static [ColumnDef<LinksCol>] {
-    LINKS_COLS
+pub const fn links_columns(has_nvlink: bool) -> &'static [ColumnDef<LinksCol>] {
+    if has_nvlink {
+        LINKS_COLS
+    } else {
+        LINKS_COLS_NO_NVLINK
+    }
 }
 
 /// Returns the processes view column schema.
@@ -874,7 +914,7 @@ mod tests {
     fn links_columns_and_cell_modes() {
         use LinksCol::{Errors, Gpu, Nic, Pcie, Rx, Tx};
 
-        let narrow = fit_columns(links_columns(), 40);
+        let narrow = fit_columns(links_columns(true), 40);
         assert_eq!(
             narrow,
             vec![
@@ -892,7 +932,7 @@ mod tests {
             ]
         );
 
-        let mid = fit_columns(links_columns(), 62);
+        let mid = fit_columns(links_columns(true), 62);
         assert_eq!(
             mid,
             vec![
@@ -911,7 +951,7 @@ mod tests {
             ]
         );
 
-        let wide = fit_columns(links_columns(), 120);
+        let wide = fit_columns(links_columns(true), 120);
         assert_eq!(
             wide,
             vec![
@@ -953,6 +993,13 @@ mod tests {
 
         assert_eq!(links_cell_mode(27), LinksCellMode::BarPctAndRate);
         assert_eq!(LinksCellMode::BarPctAndRate.bar_width(), Some(10));
+
+        let no_nvlink = fit_columns(links_columns(false), 120);
+        assert!(
+            !no_nvlink
+                .iter()
+                .any(|c| matches!(c.id, LinksCol::Tx | LinksCol::Rx))
+        );
     }
 
     #[test]

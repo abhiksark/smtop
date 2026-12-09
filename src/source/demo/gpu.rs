@@ -259,8 +259,7 @@ fn train_active_metrics(
     let base_ten = (0.705 + slot_bias * 0.5 + rng.signed_f32() * 0.024).clamp(0.68, 0.73);
     let base_dram = (0.480 + slot_bias * 0.4 + rng.signed_f32() * 0.020).clamp(0.46, 0.50);
 
-    let cyc_idx =
-        [0_usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11][usize::from(tick.to_le_bytes()[0] % 12)];
+    let cyc_idx = usize::try_from(tick % 12).unwrap_or(0);
     let outbound_nv = (0.40 + 0.05 * CYCLE_12[cyc_idx] + rng.signed_f64() * 0.03).clamp(0.33, 0.47);
     let pcie_up = (1.9 + rng.signed_f64() * 0.3) * 1.0e9;
     let pcie_down = (0.45 + rng.signed_f64() * 0.1) * 1.0e9;

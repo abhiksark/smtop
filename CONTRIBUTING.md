@@ -36,6 +36,7 @@ It runs formatting, clippy, tests, documentation, `cargo deny`, the file header 
 - Library code does not call `unwrap()` or `expect()`. Tests may.
 - Tests come first: write the failing test, then the code that passes it.
 - Coverage floors for the `smtop` crate are 90% of lines and 80% of branches. Keep `main.rs` to one line and put system access behind traits that tests can fake.
+- The floors measure library code, not tests. Mark every test module `#[cfg_attr(coverage_nightly, coverage(off))]`, under `#[cfg(test)]`.
 - The repository contains no shell scripts. Automation is a `cargo xtask` subcommand.
 - A new dependency needs a reason in its pull request and must pass `cargo deny`. Prefer the standard library and crates already in the dependency tree.
 

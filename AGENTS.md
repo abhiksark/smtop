@@ -23,6 +23,7 @@ Rules for automated agents working in this repository. They match [CONTRIBUTING.
 - Do not call `unwrap()` or `expect()` in library code.
 - Write the failing test first.
 - Hold the coverage floors: 90% of lines and 80% of branches in the `smtop` crate.
+- Mark every test module `#[cfg_attr(coverage_nightly, coverage(off))]`, under `#[cfg(test)]`, so the floors measure library code and not tests.
 - Add no shell scripts. Automation is a `cargo xtask` subcommand.
 - A new dependency needs a reason in its pull request and must pass `cargo deny`. Prefer the standard library and crates already in the dependency tree.
 

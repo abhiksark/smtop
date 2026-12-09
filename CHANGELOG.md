@@ -12,6 +12,11 @@ The format is based on [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.
 
 ### Added
 
+- Interactive terminal monitor combining DCGM 4 profiling and device watches, NVML process and capacity enrichment, and Linux `/proc` and `/sys` host and PCIe/NUMA topology readers, with automatic DCGM host-engine reconnection and responsive layouts down to `40 × 10` cells.
+- Seven keyboard- and mouse-driven views: `Overview` (`1`), `Timeline` (`2`), `Links` (`3`), `Processes` (`4`), per-GPU `Detail` (`Enter`), `Why` hint explanation (`?`), and `Alerts` (`a`).
+- Per-GPU bottleneck hints from 10-second counter medians, multi-rank job grouping (`torchrun`, `vLLM`, dataloader workers), within-job straggler markers, synchronized-idle and checkpointing timeline notes, and rolling alerts with 60-second hold.
+- Live profiling counter release and retake (`p`) so Nsight tools can run alongside smtop, display pause (`Space`) with uninterrupted background sampling, and three color schemes (`--colors metric|heat|state`, cycled with `c`, defaulting to `metric`).
+- Built-in `--demo [train|infer]` synthetic simulator with `--gpus <1..8>` and `--mig` options for running smtop without NVIDIA hardware or DCGM.
 - `smtop doctor` checks that smtop's own DCGM calls work against the host engine.
 
 ### Changed

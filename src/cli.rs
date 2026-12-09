@@ -70,7 +70,7 @@ mod tests {
     use clap::CommandFactory;
 
     #[test]
-    #[allow(clippy::float_cmp)]
+    #[expect(clippy::float_cmp)]
     fn defaults() {
         let c = Cli::try_parse_from(["smtop"]).unwrap();
         assert_eq!(c.interval, 1.0);
@@ -107,7 +107,7 @@ mod tests {
         assert!(Cli::try_parse_from(["smtop", "--demo", "--gpus", "9"]).is_err());
     }
     #[test]
-    #[allow(clippy::float_cmp)]
+    #[expect(clippy::float_cmp)]
     fn interval_range() {
         assert!(Cli::try_parse_from(["smtop", "--interval", "0"]).is_err());
         assert!(Cli::try_parse_from(["smtop", "--interval", "61"]).is_err());

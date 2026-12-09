@@ -1,0 +1,908 @@
+// src/views/overview.rs
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: 2026 The smtop authors
+
+//! Primary overview screen: `GPU` & `MIG` table, split/inline `GPU` detail,
+//! job-average history graphs, `SM` active heat strip, and host/jobs panels.
+
+use ratatui::style::{Modifier, Style};
+
+use crate::layout::{
+    FittedColumn, OverviewCol, allocate_overview, fit_columns, inner_height, inner_width,
+    overview_columns, overview_split, window_start,
+};
+use crate::model::jobs::format_gpu_list;
+use crate::model::patterns::bucket_2s_opt_f32;
+use crate::model::{GpuState, Job, MigState, TimelineMetric};
+use crate::snapshot::{ProcessList, reasons};
+use crate::ui::{
+    CellLine, CellSpan, GraphSeries, HitTarget, MetricHue, PanelOpts, ScrollThumb, TitleSegment,
+    Tone, cell_width, ellipsis, exact_span, graph_stack, heat_strip_spans, pad_right, sparkline,
+    styled_bar, time_axis_row,
+};
+use crate::views::format::{
+    GIB_F64, dash_cell, hint_tone_to_ui, memory_cell, metric_ratio_cell, power_cell, ring_tail_f32,
+    round_pct_f32, temp_cell,
+};
+use crate::views::{RenderCtx, detail};
+
+#[derive(Clone, Copy)]
+enum TableEntry {
+    Gpu { gpu_pos: usize },
+    Mig { gpu_pos: usize, mig_pos: usize },
+    Empty,
+}
+
+fn collect_table_entries(gpus: &[GpuState]) -> Vec<TableEntry> {
+    if gpus.is_empty() {
+        return vec![TableEntry::Empty];
+    }
+    let mut entries = Vec::with_capacity(gpus.len());
+    for (gpu_pos, gpu) in gpus.iter().enumerate() {
+        entries.push(TableEntry::Gpu { gpu_pos });
+        for mig_pos in 0..gpu.migs.len() {
+            entries.push(TableEntry::Mig { gpu_pos, mig_pos });
+        }
+    }
+    entries
+}
+
+fn render_gpu_index_cell(
+    gpu: &GpuState,
+    on: bool,
+    width: usize,
+    ctx: &RenderCtx<'_>,
+) -> Vec<CellSpan> {
+    let pal = ctx.palette;
+    let accent_bold = Style::new().fg(pal.accent).add_modifier(Modifier::BOLD);
+    let idx_style = if on {
+        Style::new().fg(pal.bright).add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().fg(pal.text)
+    };
+    let warn_style = Style::new().fg(pal.warn);
+    let idx_str = format!("{:>2}", gpu.index);
+
+    if 4 + idx_str.len() <= width {
+        let mut spans = vec![
+            CellSpan::plain(" "),
+            CellSpan::new(if on { "\u{25b8}" } else { " " }, accent_bold),
+            CellSpan::new(idx_str.clone(), idx_style),
+            CellSpan::plain(" "),
+            CellSpan::new(if gpu.is_outlier { "\u{25c6}" } else { " " }, warn_style),
+        ];
+        let rem = width.saturating_sub(4 + idx_str.len());
+        if rem > 0 {
+            spans.push(CellSpan::blank(rem));
+        }
+        spans
+    } else {
+        vec![exact_span(&idx_str, width, idx_style)]
+    }
+}
+
+fn render_gpu_table_row(
+    ctx: &RenderCtx<'_>,
+    gpu: &GpuState,
+    cols: &[FittedColumn<OverviewCol>],
+) -> CellLine {
+    let pal = ctx.palette;
+    let on = gpu.index == ctx.selected_gpu;
+    let dim_style = Style::new().fg(pal.dim);
+
+    let nv_reading = if gpu.latest.nvlink_tx_bytes_per_s.value().is_some()
+        || gpu.latest.nvlink_rx_bytes_per_s.value().is_some()
+    {
+        gpu.history.nvlink_util.latest().copied().flatten()
+    } else {
+        None
+    };
+    let throttled =
+        (gpu.latest.clocks.event_reasons.value().unwrap_or(0) & reasons::SW_POWER_CAP) != 0;
+
+    let mut spans = Vec::with_capacity(cols.len() * 3);
+    for col in cols {
+        let w = col.width;
+        match col.id {
+            OverviewCol::Gpu => spans.extend(render_gpu_index_cell(gpu, on, w, ctx)),
+            OverviewCol::Sm => spans.extend(metric_ratio_cell(
+                gpu.latest.prof.sm_active.value(),
+                w,
+                ctx.state.scheme,
+                ctx.state.depth,
+                MetricHue::Sm,
+                &pal,
+            )),
+            OverviewCol::Tensor => spans.extend(metric_ratio_cell(
+                gpu.latest.prof.tensor.value(),
+                w,
+                ctx.state.scheme,
+                ctx.state.depth,
+                MetricHue::Tensor,
+                &pal,
+            )),
+            OverviewCol::Dram => spans.extend(metric_ratio_cell(
+                gpu.latest.prof.dram.value(),
+                w,
+                ctx.state.scheme,
+                ctx.state.depth,
+                MetricHue::Dram,
+                &pal,
+            )),
+            OverviewCol::Nvlink => spans.extend(metric_ratio_cell(
+                nv_reading,
+                w,
+                ctx.state.scheme,
+                ctx.state.depth,
+                MetricHue::Nvlink,
+                &pal,
+            )),
+            OverviewCol::Memory => spans.extend(memory_cell(
+                gpu.latest.fb_used_bytes,
+                gpu.latest.fb_total_bytes,
+                w,
+                ctx.state.scheme,
+                ctx.state.depth,
+                &pal,
+            )),
+            OverviewCol::Power => spans.extend(power_cell(gpu.latest.power_w, throttled, w, &pal)),
+            OverviewCol::Temp => spans.extend(temp_cell(gpu.latest.gpu_temp_c, w, &pal)),
+            OverviewCol::Hint => {
+                let hint_style = Style::new().fg(pal.tone(hint_tone_to_ui(gpu.hint.tone)));
+                if w >= 2 {
+                    spans.push(exact_span(gpu.hint.label, w - 1, hint_style));
+                    spans.push(CellSpan::blank(1));
+                } else {
+                    spans.push(exact_span(gpu.hint.label, w, hint_style));
+                }
+            }
+            OverviewCol::Spark => {
+                let sw = w.saturating_sub(2);
+                if sw > 0 && gpu.history.sm_active.iter_last(sw).any(Option::is_some) {
+                    let vals = ring_tail_f32(&gpu.history.sm_active, sw);
+                    spans.push(CellSpan::blank(2));
+                    spans.extend(
+                        sparkline(&vals, sw, ctx.state.scheme, ctx.state.depth, MetricHue::Sm)
+                            .spans,
+                    );
+                } else {
+                    spans.extend(dash_cell(w, dim_style));
+                }
+            }
+        }
+    }
+
+    let target = HitTarget::GpuRow(gpu.index);
+    for span in &mut spans {
+        span.target = Some(target);
+        if on && span.style.bg.is_none() {
+            span.style = span.style.bg(pal.selected_bg);
+        }
+    }
+    CellLine::new(spans)
+}
+
+fn render_mig_table_row(
+    ctx: &RenderCtx<'_>,
+    gpu: &GpuState,
+    mig: &MigState,
+    is_last_slice: bool,
+    cols: &[FittedColumn<OverviewCol>],
+) -> CellLine {
+    let pal = ctx.palette;
+    let dim_style = Style::new().fg(pal.dim);
+    let branch = if is_last_slice {
+        '\u{2514}'
+    } else {
+        '\u{251c}'
+    };
+
+    let mut spans = Vec::with_capacity(cols.len() * 2);
+    for col in cols {
+        let w = col.width;
+        match col.id {
+            OverviewCol::Gpu => {
+                spans.push(exact_span(
+                    &format!("   {branch} {}", mig.gpu_instance),
+                    w,
+                    dim_style,
+                ));
+            }
+            OverviewCol::Sm => spans.extend(metric_ratio_cell(
+                mig.latest.prof.sm_active.value(),
+                w,
+                ctx.state.scheme,
+                ctx.state.depth,
+                MetricHue::Sm,
+                &pal,
+            )),
+            OverviewCol::Tensor => spans.extend(metric_ratio_cell(
+                mig.latest.prof.tensor.value(),
+                w,
+                ctx.state.scheme,
+                ctx.state.depth,
+                MetricHue::Tensor,
+                &pal,
+            )),
+            OverviewCol::Dram => spans.extend(metric_ratio_cell(
+                mig.latest.prof.dram.value(),
+                w,
+                ctx.state.scheme,
+                ctx.state.depth,
+                MetricHue::Dram,
+                &pal,
+            )),
+            OverviewCol::Nvlink => spans.extend(dash_cell(w, dim_style)),
+            OverviewCol::Memory => spans.extend(memory_cell(
+                mig.latest.fb_used_bytes,
+                mig.latest.fb_total_bytes,
+                w,
+                ctx.state.scheme,
+                ctx.state.depth,
+                &pal,
+            )),
+            OverviewCol::Power | OverviewCol::Temp => spans.push(CellSpan::blank(w)),
+            OverviewCol::Hint => {
+                let profile = if mig.latest.profile.trim().is_empty() {
+                    "MIG"
+                } else {
+                    mig.latest.profile.trim()
+                };
+                if w >= 2 {
+                    spans.push(exact_span(profile, w - 1, dim_style));
+                    spans.push(CellSpan::blank(1));
+                } else {
+                    spans.push(exact_span(profile, w, dim_style));
+                }
+            }
+            OverviewCol::Spark => {
+                let sw = w.saturating_sub(2);
+                if sw > 0 && mig.history.sm_active.iter_last(sw).any(Option::is_some) {
+                    let vals = ring_tail_f32(&mig.history.sm_active, sw);
+                    spans.push(CellSpan::blank(2));
+                    spans.extend(
+                        sparkline(&vals, sw, ctx.state.scheme, ctx.state.depth, MetricHue::Sm)
+                            .spans,
+                    );
+                } else {
+                    spans.extend(dash_cell(w, dim_style));
+                }
+            }
+        }
+    }
+
+    let target = HitTarget::GpuRow(gpu.index);
+    for span in &mut spans {
+        span.target = Some(target);
+    }
+    CellLine::new(spans)
+}
+
+fn render_gpu_table_box(
+    ctx: &mut RenderCtx<'_>,
+    width: usize,
+    box_height: usize,
+    bordered: bool,
+    entries: &[TableEntry],
+) -> Vec<CellLine> {
+    let pal = ctx.palette;
+    let iw = inner_width(width, bordered);
+    let ih = inner_height(box_height, bordered);
+    let vis = ih.saturating_sub(1);
+    let gpus = ctx.model.gpus();
+
+    let sel_entry = entries
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                TableEntry::Gpu { gpu_pos } if gpus[*gpu_pos].index == ctx.selected_gpu
+            )
+        })
+        .unwrap_or(0);
+    let st = window_start(entries.len(), vis, sel_entry);
+    let cols = fit_columns(overview_columns(ctx.model.has_nvlink()), iw);
+
+    let dim_style = Style::new().fg(pal.dim);
+    let mut lines = Vec::with_capacity(ih);
+    if ih > 0 {
+        let hdr_spans: Vec<CellSpan> = cols
+            .iter()
+            .map(|c| {
+                if c.id == OverviewCol::Spark {
+                    exact_span(
+                        &format!("  SM \u{b7} last {} s", c.width.saturating_sub(2)),
+                        c.width,
+                        dim_style,
+                    )
+                } else {
+                    CellSpan::new(pad_right(c.id.header(c.width), c.width), dim_style)
+                }
+            })
+            .collect();
+        lines.push(CellLine::new(hdr_spans));
+
+        for entry in entries.iter().skip(st).take(vis) {
+            match *entry {
+                TableEntry::Gpu { gpu_pos } => {
+                    lines.push(render_gpu_table_row(ctx, &gpus[gpu_pos], &cols));
+                }
+                TableEntry::Mig { gpu_pos, mig_pos } => {
+                    let gpu = &gpus[gpu_pos];
+                    let is_last = mig_pos + 1 == gpu.migs.len();
+                    lines.push(render_mig_table_row(
+                        ctx,
+                        gpu,
+                        &gpu.migs[mig_pos],
+                        is_last,
+                        &cols,
+                    ));
+                }
+                TableEntry::Empty => {
+                    lines.push(CellLine::new(vec![exact_span(
+                        " No GPUs reported.",
+                        iw,
+                        dim_style,
+                    )]));
+                }
+            }
+        }
+    }
+
+    let title_bold = Style::new().fg(pal.title).add_modifier(Modifier::BOLD);
+    let accent_bold = Style::new().fg(pal.accent).add_modifier(Modifier::BOLD);
+    let mut title = vec![TitleSegment::keep("gpus", title_bold)];
+    if entries.len() > vis && vis > 0 {
+        let end = (st + vis).min(entries.len());
+        title.push(TitleSegment::keep(
+            format!(" {}-{end} of {}", st + 1, entries.len()),
+            accent_bold,
+        ));
+    }
+    title.push(TitleSegment::droppable(" \u{b7} bars = now", dim_style, 4));
+    title.push(TitleSegment::droppable(
+        " \u{b7} hint = last 10 s",
+        dim_style,
+        3,
+    ));
+    if gpus.iter().any(|g| g.is_outlier) || ctx.model.jobs().iter().any(|j| j.gpus.len() >= 3) {
+        title.push(TitleSegment::droppable(
+            " \u{b7} \u{25c6} = differs from the rest",
+            dim_style,
+            2,
+        ));
+    }
+
+    let opts = PanelOpts::from_palette(&pal, bordered).with_scroll(ScrollThumb::new(
+        st,
+        vis,
+        entries.len(),
+    ));
+    ctx.panel_box(&title, &lines, width, box_height, opts)
+}
+
+fn render_history_box(
+    ctx: &mut RenderCtx<'_>,
+    width: usize,
+    box_height: usize,
+    bordered: bool,
+) -> Vec<CellLine> {
+    let pal = ctx.palette;
+    let iw = inner_width(width, bordered);
+    let ih = inner_height(box_height, bordered);
+    let lab = if iw >= 60 { 15 } else { 0 };
+    let gw = iw.saturating_sub(lab);
+    let samples = gw.saturating_mul(2).max(1);
+
+    let defs = [
+        ("SM active", TimelineMetric::SmActive, MetricHue::Sm),
+        ("Tensor", TimelineMetric::Tensor, MetricHue::Tensor),
+        ("HBM bw", TimelineMetric::Hbm, MetricHue::Dram),
+    ];
+
+    let mut backing: Vec<(Vec<f32>, String)> = Vec::with_capacity(defs.len());
+    for &(_, metric, _) in &defs {
+        let raw = ctx
+            .model
+            .job_average_history(ctx.selected_gpu, metric, samples);
+        let readout = raw.last().copied().flatten().map_or_else(
+            || "   \u{2013}".to_owned(),
+            |v| format!("{:>3}%", round_pct_f32(v)),
+        );
+        let vals: Vec<f32> = raw
+            .into_iter()
+            .map(|x| x.unwrap_or(0.0).clamp(0.0, 1.0))
+            .collect();
+        backing.push((vals, readout));
+    }
+
+    let series: Vec<GraphSeries<'_>> = defs
+        .iter()
+        .zip(backing.iter())
+        .map(|(&(name, _, hue), (vals, rd))| GraphSeries::new(name, vals, hue, rd))
+        .collect();
+
+    let lines = graph_stack(&series, gw, ih, lab, ctx.state.scheme, ctx.state.depth);
+    let title_bold = Style::new().fg(pal.title).add_modifier(Modifier::BOLD);
+    let dim_style = Style::new().fg(pal.dim);
+    let subtitle = if ctx.model.job_for_gpu(ctx.selected_gpu).is_some() {
+        " \u{b7} average of the job's GPUs"
+    } else if ctx.model.gpus().len() > 1 {
+        " \u{b7} average of all GPUs"
+    } else {
+        " \u{b7} SM active"
+    };
+    let title = [
+        TitleSegment::keep("history", title_bold),
+        TitleSegment::droppable(subtitle, dim_style, 1),
+    ];
+    ctx.panel_box(
+        &title,
+        &lines,
+        width,
+        box_height,
+        PanelOpts::from_palette(&pal, bordered),
+    )
+}
+
+fn render_heat_box(
+    ctx: &mut RenderCtx<'_>,
+    width: usize,
+    box_height: usize,
+    bordered: bool,
+) -> Vec<CellLine> {
+    let pal = ctx.palette;
+    let iw = inner_width(width, bordered);
+    let ih = inner_height(box_height, bordered);
+    let lab = 8.min(iw);
+    let cw = iw.saturating_sub(lab);
+    let dim_style = Style::new().fg(pal.dim);
+    let text_style = Style::new().fg(pal.text);
+    let bright_bold = Style::new().fg(pal.bright).add_modifier(Modifier::BOLD);
+
+    let mut lines = Vec::with_capacity(ih);
+    if ih > 0 {
+        lines.push(CellLine::new(vec![
+            CellSpan::blank(lab),
+            time_axis_row(cw, dim_style),
+        ]));
+        for gpu in ctx.model.gpus().iter().take(ih.saturating_sub(1)) {
+            let on = gpu.index == ctx.selected_gpu;
+            let prefix = if on { " \u{25b8}" } else { "  " };
+            let label = exact_span(
+                &format!("{prefix} GPU{}", gpu.index),
+                lab,
+                if on { bright_bold } else { text_style },
+            )
+            .with_target(HitTarget::GpuRow(gpu.index));
+            let buckets = bucket_2s_opt_f32(&gpu.history.sm_active, cw);
+            let strip =
+                heat_strip_spans(&buckets, ctx.state.scheme, ctx.state.depth, MetricHue::Sm);
+            let mut spans = Vec::with_capacity(1 + strip.spans.len());
+            spans.push(label);
+            spans.extend(strip.spans);
+            lines.push(CellLine::new(spans));
+        }
+    }
+
+    let title_bold = Style::new().fg(pal.title).add_modifier(Modifier::BOLD);
+    let title = [
+        TitleSegment::keep("timeline", title_bold),
+        TitleSegment::droppable(" \u{b7} SM active \u{b7} 1 column = 2 s", dim_style, 1),
+        TitleSegment::droppable(" \u{b7} press 2 for more", dim_style, 2),
+    ];
+    ctx.panel_box(
+        &title,
+        &lines,
+        width,
+        box_height,
+        PanelOpts::from_palette(&pal, bordered),
+    )
+}
+
+fn is_mig_only_job(job: &Job) -> bool {
+    !job.ranks.is_empty()
+        && job
+            .ranks
+            .iter()
+            .flat_map(|r| &r.usages)
+            .all(|u| u.gpu_instance.is_some())
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+fn build_host_panel_lines(ctx: &RenderCtx<'_>, hiw: usize) -> Vec<CellLine> {
+    let pal = ctx.palette;
+    let text_style = Style::new().fg(pal.text);
+    let dim_style = Style::new().fg(pal.dim);
+
+    let Some(snap) = ctx.model.latest_snapshot() else {
+        return vec![CellLine::new(vec![exact_span(
+            " No host data",
+            hiw,
+            dim_style,
+        )])];
+    };
+    let hs = &snap.host;
+    let cpu_bar = styled_bar(
+        hs.cpu_busy,
+        10,
+        ctx.state.scheme,
+        ctx.state.depth,
+        MetricHue::Cpu,
+        Tone::Text,
+    );
+    let cpu_pct = round_pct_f32(hs.cpu_busy);
+    let cores_room = hiw.saturating_sub(22);
+    let cores_txt = if hs.cores > 0 {
+        format!("  {} cores", hs.cores)
+    } else {
+        String::new()
+    };
+
+    let ram_frac = if hs.ram_total_bytes > 0 {
+        ((hs.ram_used_bytes as f64) / (hs.ram_total_bytes as f64)) as f32
+    } else {
+        0.0
+    };
+    let ram_bar = styled_bar(
+        ram_frac,
+        10,
+        ctx.state.scheme,
+        ctx.state.depth,
+        MetricHue::Memory,
+        Tone::Text,
+    );
+    let ram_u = ((hs.ram_used_bytes as f64) / GIB_F64).round() as u64;
+    let ram_t = ((hs.ram_total_bytes as f64) / GIB_F64).round() as u64;
+
+    let dr = hs.disk_read_bytes_per_s.max(0.0) / 1.0e9;
+    let dw = hs.disk_write_bytes_per_s.max(0.0) / 1.0e9;
+    let dw_style = if dw > 2.0 {
+        Style::new()
+            .fg(pal.hue(MetricHue::Disk))
+            .add_modifier(Modifier::BOLD)
+    } else {
+        text_style
+    };
+
+    let nic_total: f64 = hs
+        .nics
+        .iter()
+        .map(|n| (n.tx_bytes_per_s + n.rx_bytes_per_s).max(0.0))
+        .sum::<f64>()
+        / 1.0e9;
+    let nic_meta = if !hs.nics.is_empty()
+        && let Some(rate) = hs.nics[0].rate_bytes_per_s.filter(|&r| r > 0.0)
+    {
+        let gbps = ((rate * 8.0) / 1.0e9).round() as u64;
+        format!(" \u{b7} {} \u{d7} {gbps}G", hs.nics.len())
+    } else {
+        String::new()
+    };
+    let nic_num = format!("{nic_total:.1}");
+    let nic_meta_room = hiw.saturating_sub(15 + nic_num.len());
+
+    vec![
+        CellLine::new(vec![
+            CellSpan::new(" CPU   ", text_style),
+            cpu_bar,
+            CellSpan::new(format!(" {cpu_pct:>3}"), text_style),
+            CellSpan::new("%", dim_style),
+            exact_span(&cores_txt, cores_room, dim_style),
+        ]),
+        CellLine::new(vec![
+            CellSpan::new(" RAM   ", text_style),
+            ram_bar,
+            CellSpan::new(format!(" {ram_u}"), text_style),
+            exact_span(
+                &format!("/{ram_t} GB"),
+                hiw.saturating_sub(18 + ram_u.to_string().len()),
+                dim_style,
+            ),
+        ]),
+        CellLine::new(vec![
+            CellSpan::new(" disk  ", text_style),
+            CellSpan::new("read ", dim_style),
+            CellSpan::new(format!("{dr:.1}"), text_style),
+            CellSpan::new("  write ", dim_style),
+            CellSpan::new(format!("{dw:.1}"), dw_style),
+            CellSpan::new(" GB/s", dim_style),
+        ]),
+        CellLine::new(vec![
+            CellSpan::new(" NIC   ", text_style),
+            CellSpan::new("\u{2191}\u{2193} ", dim_style),
+            CellSpan::new(nic_num, text_style),
+            CellSpan::new(" GB/s", dim_style),
+            exact_span(&nic_meta, nic_meta_room, dim_style),
+        ]),
+    ]
+}
+
+fn format_mig_jobs_summary(mig_jobs: &[&Job], jiw: usize, dim_style: Style) -> CellLine {
+    let mut mig_gpus: Vec<u32> = mig_jobs
+        .iter()
+        .flat_map(|mj| mj.gpus.iter().copied())
+        .collect();
+    mig_gpus.sort_unstable();
+    mig_gpus.dedup();
+    CellLine::new(vec![exact_span(
+        &format!(
+            " {} MIG slice jobs on GPU {}",
+            mig_jobs.len(),
+            format_gpu_list(&mig_gpus)
+        ),
+        jiw,
+        dim_style,
+    )])
+}
+
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn build_jobs_panel_lines(ctx: &RenderCtx<'_>, jiw: usize) -> Vec<CellLine> {
+    let pal = ctx.palette;
+    let text_style = Style::new().fg(pal.text);
+    let dim_style = Style::new().fg(pal.dim);
+    let bright_bold = Style::new().fg(pal.bright).add_modifier(Modifier::BOLD);
+    let warn_style = Style::new().fg(pal.warn);
+
+    let ordered_jobs = ctx.model.jobs_for_selection(ctx.selected_gpu);
+    let (mig_jobs, main_jobs): (Vec<&Job>, Vec<&Job>) =
+        ordered_jobs.into_iter().partition(|j| is_mig_only_job(j));
+
+    let mut job_lines: Vec<CellLine> = Vec::with_capacity(4);
+    if main_jobs.is_empty() && mig_jobs.is_empty() {
+        let msg = if ctx
+            .model
+            .latest_snapshot()
+            .is_some_and(|s| matches!(s.processes, ProcessList::Unavailable))
+        {
+            " Process info unavailable (NVML)"
+        } else {
+            " No active GPU jobs"
+        };
+        job_lines.push(CellLine::new(vec![exact_span(msg, jiw, dim_style)]));
+    } else if main_jobs.len() == 1 {
+        let j = main_jobs[0];
+        job_lines.push(CellLine::new(vec![exact_span(
+            &format!(" {}", j.label),
+            jiw,
+            bright_bold,
+        )]));
+        let user = j.user.as_deref().unwrap_or("?");
+        let gpus_s = format_gpu_list(&j.gpus);
+        job_lines.push(CellLine::new(vec![exact_span(
+            &format!(" {user} \u{b7} GPU {gpus_s}"),
+            jiw,
+            text_style,
+        )]));
+        if j.workers.count > 0 {
+            let w_cpu = (j.workers.cpu_cores * 100.0).round() as u32;
+            job_lines.push(CellLine::new(vec![exact_span(
+                &format!(
+                    " {} dataloader workers \u{b7} CPU {w_cpu}%",
+                    j.workers.count
+                ),
+                jiw,
+                dim_style,
+            )]));
+        }
+        if mig_jobs.is_empty() {
+            job_lines.push(CellLine::new(vec![exact_span(
+                " press 4 to see each rank",
+                jiw,
+                dim_style,
+            )]));
+        } else {
+            job_lines.push(format_mig_jobs_summary(&mig_jobs, jiw, dim_style));
+        }
+    } else {
+        let reserve_mig = usize::from(!mig_jobs.is_empty() && !main_jobs.is_empty());
+        let limit = 4_usize.saturating_sub(reserve_mig);
+        for (idx, j) in main_jobs.iter().take(limit).enumerate() {
+            let is_sel = j.gpus.contains(&ctx.selected_gpu);
+            let all_idle = !j.gpus.is_empty()
+                && j.gpus
+                    .iter()
+                    .all(|&g| ctx.model.gpu(g).is_some_and(|gs| gs.idle_5m));
+            let st = if all_idle {
+                warn_style
+            } else if is_sel && idx == 0 {
+                bright_bold
+            } else {
+                text_style
+            };
+            let idle_tag = if all_idle { " \u{b7} idle" } else { "" };
+            job_lines.push(CellLine::new(vec![exact_span(
+                &format!(
+                    " {} \u{b7} GPU {}{idle_tag}",
+                    j.label,
+                    format_gpu_list(&j.gpus)
+                ),
+                jiw,
+                st,
+            )]));
+        }
+        if !mig_jobs.is_empty() && job_lines.len() < 4 {
+            job_lines.push(format_mig_jobs_summary(&mig_jobs, jiw, dim_style));
+        }
+    }
+    job_lines.truncate(4);
+    job_lines
+}
+
+fn render_host_jobs_panels(ctx: &mut RenderCtx<'_>, width: usize) -> Vec<CellLine> {
+    let pal = ctx.palette;
+    let hw = 40.min(width / 2);
+    let jw = width.saturating_sub(hw);
+    let host_lines = build_host_panel_lines(ctx, inner_width(hw, true));
+    let job_lines = build_jobs_panel_lines(ctx, inner_width(jw, true));
+
+    let title_bold = Style::new().fg(pal.title).add_modifier(Modifier::BOLD);
+    let host_box = ctx.panel_box(
+        &[TitleSegment::keep("host", title_bold)],
+        &host_lines,
+        hw,
+        6,
+        PanelOpts::from_palette(&pal, true),
+    );
+    let jobs_box = ctx.panel_box(
+        &[TitleSegment::keep("jobs", title_bold)],
+        &job_lines,
+        jw,
+        6,
+        PanelOpts::from_palette(&pal, true),
+    );
+    ctx.hjoin(&[(hw, host_box), (jw, jobs_box)])
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+fn render_host_strip(ctx: &RenderCtx<'_>, width: usize) -> CellLine {
+    let pal = ctx.palette;
+    let dim_style = Style::new().fg(pal.dim);
+    let text_style = Style::new().fg(pal.text);
+    let bright_style = Style::new().fg(pal.bright);
+
+    let Some(snap) = ctx.model.latest_snapshot() else {
+        return CellLine::blank(width);
+    };
+    let hs = &snap.host;
+    let cpu_pct = round_pct_f32(hs.cpu_busy);
+    let ram_u = ((hs.ram_used_bytes as f64) / GIB_F64).round() as u64;
+    let ram_t = ((hs.ram_total_bytes as f64) / GIB_F64).round() as u64;
+    let dr = hs.disk_read_bytes_per_s.max(0.0) / 1.0e9;
+    let dw = hs.disk_write_bytes_per_s.max(0.0) / 1.0e9;
+    let dw_style = if dw > 2.0 {
+        Style::new()
+            .fg(pal.hue(MetricHue::Disk))
+            .add_modifier(Modifier::BOLD)
+    } else {
+        text_style
+    };
+    let nic_gbs: f64 = hs
+        .nics
+        .iter()
+        .map(|n| (n.tx_bytes_per_s + n.rx_bytes_per_s).max(0.0))
+        .sum::<f64>()
+        / 1.0e9;
+
+    let parts: Vec<Vec<CellSpan>> = vec![
+        vec![CellSpan::new(" host ", dim_style)],
+        vec![
+            CellSpan::new("CPU ", dim_style),
+            CellSpan::new(cpu_pct.to_string(), text_style),
+            CellSpan::new("%", dim_style),
+        ],
+        vec![
+            CellSpan::new(" \u{b7} RAM ", dim_style),
+            CellSpan::new(ram_u.to_string(), text_style),
+            CellSpan::new(format!("/{ram_t}G"), dim_style),
+        ],
+        vec![
+            CellSpan::new(" \u{b7} disk r ", dim_style),
+            CellSpan::new(format!("{dr:.1}"), text_style),
+            CellSpan::new(" w ", dim_style),
+            CellSpan::new(format!("{dw:.1}"), dw_style),
+            CellSpan::new(" GB/s", dim_style),
+        ],
+        vec![
+            CellSpan::new(" \u{b7} NIC ", dim_style),
+            CellSpan::new(format!("{nic_gbs:.1}"), text_style),
+            CellSpan::new(" GB/s", dim_style),
+        ],
+    ];
+
+    let mut spans = Vec::new();
+    let mut used = 0_usize;
+    for part in parts {
+        let pw: usize = part.iter().map(CellSpan::cell_width).sum();
+        if used + pw > width {
+            break;
+        }
+        used += pw;
+        spans.extend(part);
+    }
+
+    let job_summary = ctx
+        .model
+        .job_for_gpu(ctx.selected_gpu)
+        .map(|j| j.label.clone())
+        .or_else(|| ctx.model.jobs().first().map(|j| j.label.clone()));
+
+    if let Some(lbl) = job_summary
+        && width.saturating_sub(used) >= 12
+    {
+        let room = width - used - 7;
+        let clipped = ellipsis(&lbl, room);
+        used += 7 + cell_width(&clipped);
+        if used <= width {
+            spans.push(CellSpan::new("   job ", dim_style));
+            spans.push(CellSpan::new(clipped, bright_style));
+        }
+    }
+
+    CellLine::new(spans)
+}
+
+fn render_overview_main(
+    ctx: &mut RenderCtx<'_>,
+    width: usize,
+    body_height: usize,
+) -> Vec<CellLine> {
+    let gpu_count = ctx.model.gpus().len();
+    let entries = collect_table_entries(ctx.model.gpus());
+    let ov = allocate_overview(width, body_height, gpu_count, entries.len());
+
+    let mut out = Vec::with_capacity(body_height);
+    out.extend(render_gpu_table_box(
+        ctx,
+        width,
+        ov.gpu_table,
+        ov.bordered,
+        &entries,
+    ));
+
+    if ov.inline_detail > 0 {
+        out.extend(detail::render_detail(ctx, width, ov.inline_detail));
+    }
+    if ov.history > 0 {
+        out.extend(render_history_box(ctx, width, ov.history, ov.bordered));
+    }
+    if ov.timeline_heat > 0 {
+        out.extend(render_heat_box(ctx, width, ov.timeline_heat, ov.bordered));
+    }
+    if ov.host_jobs_panels > 0 {
+        out.extend(render_host_jobs_panels(ctx, width));
+    }
+
+    let target_before_strip = body_height.saturating_sub(ov.host_strip);
+    while out.len() < target_before_strip {
+        out.push(CellLine::default());
+    }
+    if ov.host_strip > 0 {
+        out.push(render_host_strip(ctx, width));
+    }
+
+    out
+}
+
+/// Renders the full overview screen (split-screen at `width >= 170 && gpu_count > 2`).
+pub(crate) fn render_overview(
+    ctx: &mut RenderCtx<'_>,
+    width: usize,
+    body_height: usize,
+) -> Vec<CellLine> {
+    let gpu_count = ctx.model.gpus().len();
+    if let Some(split) = overview_split(width, gpu_count) {
+        let left = render_overview_main(ctx, split.left_width, body_height);
+        let right = detail::render_detail(ctx, split.right_width, body_height);
+        return ctx.hjoin(&[(split.left_width, left), (split.right_width, right)]);
+    }
+    render_overview_main(ctx, width, body_height)
+}

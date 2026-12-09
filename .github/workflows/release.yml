@@ -47,11 +47,11 @@ jobs:
       - name: Check the glibc ceiling
         run: cargo xtask glibc-check target/release/smtop
       - name: Choose the tag
-        # A tag push packages that tag. A manual run packages "v" plus the
-        # version in Cargo.toml, which the tag check in `cargo xtask package`
-        # accepts.
+        # A tag push packages that tag. A manual run, from a branch or a tag,
+        # packages "v" plus the version in Cargo.toml, which the tag check in
+        # `cargo xtask package` accepts.
         run: |
-          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
             tag="$GITHUB_REF_NAME"
           else
             tag="v$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -n 1)"
@@ -60,17 +60,17 @@ jobs:
       - name: Package
         run: cargo xtask package target/release/smtop "$RELEASE_TAG" dist
       - name: Keep the archive
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        if: github.event_name != 'push'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
           path: dist/
           if-no-files-found: error
-      - if: startsWith(github.ref, 'refs/tags/')
+      - if: github.event_name == 'push'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*.tar.gz
-      - if: startsWith(github.ref, 'refs/tags/')
+      - if: github.event_name == 'push'
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           files: dist/*

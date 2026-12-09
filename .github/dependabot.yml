@@ -8,6 +8,13 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # Pinned to the versions nvml-wrapper and crossterm depend on, so the
+      # tree holds one copy of each. Move them when those crates do.
+      - dependency-name: libloading
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: signal-hook
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
   - package-ecosystem: github-actions
     directory: /
     schedule:

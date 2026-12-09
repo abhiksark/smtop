@@ -46,6 +46,15 @@ pub trait Probe {
     ///
     /// Returns the reason the request failed.
     fn http_get(&self, addr: &str, path: &str, timeout: Duration) -> Result<String, String>;
+
+    /// Checks smtop's own DCGM FFI bindings against the running host engine.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason the bindings check failed.
+    fn dcgm_bindings(&self) -> Result<String, String> {
+        Err("not available".into())
+    }
 }
 
 /// The `dcgmi dmon` field groups the report samples (DCGM 4.5.2 field IDs, as
@@ -149,6 +158,10 @@ impl Probe for System {
         } else {
             Err(format!("HTTP status: {status}"))
         }
+    }
+
+    fn dcgm_bindings(&self) -> Result<String, String> {
+        crate::source::dcgm::check()
     }
 }
 
@@ -279,6 +292,12 @@ pub fn write_report(p: &dyn Probe, out: &mut dyn Write) -> io::Result<()> {
         .as_ref()
         .is_err_and(|reason| reason.starts_with("timed out"));
     section(out, "profiling groups", profile)?;
+    let bindings = if engine_hung {
+        Err("not sampled: dcgmi profile -l timed out".to_owned())
+    } else {
+        p.dcgm_bindings()
+    };
+    section(out, "dcgm bindings", bindings)?;
     for ids in DMON_GROUPS {
         let result = if engine_hung {
             Err("not sampled: dcgmi profile -l timed out".to_owned())
@@ -515,6 +534,8 @@ mod tests {
         files: HashMap<PathBuf, String>,
         dirs: HashMap<PathBuf, Vec<String>>,
         http: HashMap<String, Result<String, String>>,
+        bindings: Option<Result<String, String>>,
+        bindings_calls: std::cell::Cell<usize>,
         calls: std::cell::RefCell<Vec<String>>,
     }
 
@@ -554,6 +575,11 @@ mod tests {
             p
         }
 
+        fn bindings(mut self, result: Result<&str, &str>) -> Self {
+            self.bindings = Some(result.map(str::to_owned).map_err(str::to_owned));
+            self
+        }
+
         fn proc(self, pid: u32, parent: u32, cmdline: Option<&str>) -> Self {
             let mut p = self.file(
                 &format!("/proc/{pid}/stat"),
@@ -590,6 +616,10 @@ mod tests {
                 .cmd("nvidia-smi topo -m", "GPU0 X\n")
                 .cmd("nvidia-smi nvlink -s", "none\n")
                 .cmd("dcgmi profile -l", "groups\n")
+                .bindings(Ok(
+                    "smtop's DCGM 4.5.2 bindings: libdcgm 4.5.2, host engine 4.5.2; 1 GPUs\n\
+                     GPU 0: A6000, gpu_util 0, sm_active 0.000",
+                ))
                 .dir("/sys/class/infiniband", &["mlx5_0"])
                 .dir("/sys/class/infiniband/mlx5_0/ports", &["1"])
                 .file("/sys/class/infiniband/mlx5_0/ports/1/state", "4: ACTIVE\n")
@@ -632,19 +662,26 @@ mod tests {
                 .cloned()
                 .unwrap_or_else(|| Err("connection refused".into()))
         }
+        fn dcgm_bindings(&self) -> Result<String, String> {
+            self.bindings_calls.set(self.bindings_calls.get() + 1);
+            self.bindings
+                .clone()
+                .unwrap_or_else(|| Err(crate::source::SourceError::DcgmMissing.to_string()))
+        }
     }
 
     #[test]
     fn report_lists_sections_in_order() {
         let r = report(&FakeProbe::healthy_node());
         let titles: Vec<&str> = r.lines().filter(|l| l.starts_with("== ")).collect();
-        assert_eq!(titles.len(), 16);
+        assert_eq!(titles.len(), 17);
         assert_eq!(titles[0], "== system ==");
+        assert_eq!(titles[7], "== dcgm bindings ==");
         assert_eq!(
-            titles[7],
+            titles[8],
             "== dmon 1001,1002,1003,1004,1005,1006,1007,1008 =="
         );
-        assert_eq!(titles[15], "== dcgm-exporter ==");
+        assert_eq!(titles[16], "== dcgm-exporter ==");
         assert!(r.starts_with(&format!("smtop doctor {}", env!("CARGO_PKG_VERSION"))));
         assert_eq!(
             r.lines().nth(1).unwrap(),
@@ -863,7 +900,7 @@ mod tests {
         assert_eq!(
             r.matches("(failed: not sampled: dcgmi profile -l timed out)")
                 .count(),
-            6
+            7
         );
     }
 
@@ -937,8 +974,8 @@ mod tests {
         let calls = p.calls.borrow();
         assert!(!calls[..*made].iter().any(|c| c.starts_with("dcgmi dmon")));
         assert!(calls[*made..].iter().any(|c| c.starts_with("dcgmi dmon")));
-        // The header and each of the 16 sections are flushed as they complete.
-        assert_eq!(out.flushed.len(), 17);
+        // The header and each of the 17 sections are flushed as they complete.
+        assert_eq!(out.flushed.len(), 18);
         assert_eq!(out.text, report(&FakeProbe::healthy_node()));
     }
 
@@ -1099,6 +1136,34 @@ mod tests {
             System
                 .http_get("not an address", "/", Duration::from_secs(1))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn bindings_section_shows_the_check() {
+        let p = engine_up().bindings(Ok("connected to host engine"));
+        let r = report(&p);
+        assert!(r.contains("== dcgm bindings ==\nconnected to host engine\n"));
+        assert_eq!(p.bindings_calls.get(), 1);
+    }
+
+    #[test]
+    fn bindings_failure_is_reported() {
+        let p = engine_up().bindings(Err("boom"));
+        let r = report(&p);
+        assert!(r.contains("== dcgm bindings ==\n(failed: boom)\n"));
+        assert_eq!(p.bindings_calls.get(), 1);
+    }
+
+    #[test]
+    fn bindings_check_is_skipped_when_the_engine_hangs() {
+        let p = FakeProbe::empty()
+            .cmd_err("dcgmi profile -l", "timed out after 10 s")
+            .bindings(Ok("should not run"));
+        let r = report(&p);
+        assert_eq!(p.bindings_calls.get(), 0);
+        assert!(
+            r.contains("== dcgm bindings ==\n(failed: not sampled: dcgmi profile -l timed out)\n")
         );
     }
 

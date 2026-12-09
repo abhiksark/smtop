@@ -64,6 +64,7 @@ fn parse_interval(s: &str) -> Result<f64, String> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use clap::CommandFactory;

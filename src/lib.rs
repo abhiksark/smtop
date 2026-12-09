@@ -4,6 +4,9 @@
 
 //! smtop: a terminal monitor for NVIDIA datacenter GPUs.
 
+// Lets test modules opt out of the coverage measurement (see CONTRIBUTING.md).
+#![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
+
 use std::ffi::OsString;
 use std::io::{self, Write};
 
@@ -92,6 +95,7 @@ fn write_failed(e: &io::Error, err: &mut dyn Write) -> u8 {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::path::Path;
     use std::time::Duration;
@@ -200,15 +204,6 @@ mod tests {
         );
         assert!(out.is_empty());
         assert!(String::from_utf8(err).unwrap().contains("--bogus"));
-    }
-    #[test]
-    fn test_fakes_answer_errors() {
-        let (p, d) = (NullProbe, Duration::from_secs(1));
-        assert!(doctor::Probe::run(&p, "x", &[], d).is_err());
-        assert!(doctor::Probe::read(&p, Path::new("/")).is_err());
-        assert!(doctor::Probe::list(&p, Path::new("/")).is_err());
-        assert!(doctor::Probe::http_get(&p, "a", "/", d).is_err());
-        assert!(Failing(io::ErrorKind::BrokenPipe).flush().is_ok());
     }
     #[test]
     fn run_reports_usage_errors() {

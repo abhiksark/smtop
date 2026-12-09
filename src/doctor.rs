@@ -499,6 +499,7 @@ fn ancestry(p: &dyn Probe, start: u32) -> String {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::collections::HashMap;
     use std::io::{Read, Write};
@@ -957,7 +958,6 @@ mod tests {
         let p = FakeProbe::healthy_node();
         assert!(write_report(&p, &mut BrokenPipe).is_err());
         assert!(p.calls.borrow().is_empty());
-        assert!(BrokenPipe.flush().is_ok());
     }
 
     #[test]

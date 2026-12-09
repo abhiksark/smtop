@@ -6,6 +6,7 @@
 members = [".", "xtask"]
 
 [workspace.lints.rust]
+missing_docs = "warn"
 unsafe_code = "deny"
 # Set by cargo llvm-cov on nightly; see the coverage attribute in src/lib.rs.
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(coverage_nightly)"] }

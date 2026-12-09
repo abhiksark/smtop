@@ -1,5 +1,5 @@
 <!-- AGENTS.md -->
-<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
 <!-- SPDX-FileCopyrightText: 2026 The smtop authors -->
 
 # Agent guide
@@ -17,7 +17,7 @@ Rules for automated agents working in this repository. They match [CONTRIBUTING.
 
 ## Code rules
 
-- Start every Rust, TOML, Markdown and YAML file, and `.gitignore`, with the three-line header: the repository-relative path, `SPDX-License-Identifier: MIT OR Apache-2.0`, and `SPDX-FileCopyrightText: 2026 The smtop authors`, in the file's comment syntax.
+- Start every Rust, TOML, Markdown and YAML file, and `.gitignore`, with the three-line header: the repository-relative path, `SPDX-License-Identifier: Apache-2.0`, and `SPDX-FileCopyrightText: 2026 The smtop authors`, in the file's comment syntax.
 - Satisfy clippy `pedantic` with `-D warnings`.
 - `unsafe` code is allowed only in `src/source/dcgm/` and, if needed, in `src/source/nvml/`. Every `unsafe` block carries a `// SAFETY:` comment. Everywhere else `unsafe` code is denied.
 - Do not call `unwrap()` or `expect()` in library code.

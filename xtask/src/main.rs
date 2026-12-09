@@ -125,7 +125,9 @@ fn coverage() -> Result<(), String> {
 }
 
 fn run_one(name: &str, rest: &[String]) -> Result<(), String> {
-    if let Some(step) = cargo_step(name) {
+    if rest.is_empty()
+        && let Some(step) = cargo_step(name)
+    {
         let mut cmd = Command::new("cargo");
         cmd.args(step.args).envs(step.env.iter().copied());
         return exec(cmd);
@@ -214,6 +216,11 @@ mod tests {
         );
         assert_eq!(measure[..4], ["run", NIGHTLY, "cargo", "llvm-cov"]);
         assert!(measure.contains(&"--branch"));
+    }
+
+    #[test]
+    fn cargo_steps_reject_extra_arguments() {
+        assert!(run_one("fmt", &["src".to_owned()]).is_err());
     }
 
     #[test]

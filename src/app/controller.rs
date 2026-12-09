@@ -112,9 +112,9 @@ impl App {
     }
 
     /// Reconciles [`Self::profiling_enabled`] with the sampler thread's [`Source::set_profiling`](crate::source::Source::set_profiling) outcome.
-    pub fn on_profiling_result(&mut self, result: &Result<(), SourceError>) {
+    pub fn on_profiling_result(&mut self, requested: bool, result: &Result<(), SourceError>) {
         if result.is_err() {
-            self.profiling_enabled = !self.profiling_enabled;
+            self.profiling_enabled = !requested;
         }
     }
 
@@ -156,9 +156,9 @@ impl App {
             KeyCode::Char('2') => self.state.select_view(ViewId::Timeline),
             KeyCode::Char('3') => self.state.select_view(ViewId::Links),
             KeyCode::Char('4') => self.state.select_view(ViewId::Processes),
-            KeyCode::Down | KeyCode::Char('j') => self.step_gpu(true),
-            KeyCode::Up | KeyCode::Char('k') => self.step_gpu(false),
-            KeyCode::Enter => self.state.push_view(ViewId::Detail),
+            KeyCode::Down | KeyCode::Char('j') => self.step_selection(true),
+            KeyCode::Up | KeyCode::Char('k') => self.step_selection(false),
+            KeyCode::Enter => self.activate_selection(),
             KeyCode::Esc if !self.state.pop_view() => {
                 self.state.view = ViewId::Overview;
             }
@@ -188,8 +188,8 @@ impl App {
                     self.apply_hit_target(target);
                 }
             }
-            MouseEventKind::ScrollDown => self.step_gpu(true),
-            MouseEventKind::ScrollUp => self.step_gpu(false),
+            MouseEventKind::ScrollDown => self.step_selection(true),
+            MouseEventKind::ScrollUp => self.step_selection(false),
             _ => {}
         }
         AppAction::Continue
@@ -247,6 +247,37 @@ impl App {
             .unwrap_or(gpus.len() - 1)
             .min(gpus.len() - 1);
         self.state.selected_gpu = gpus[clamped].index;
+    }
+
+    fn step_selection(&mut self, forward: bool) {
+        if self.state.view == ViewId::Alerts {
+            let count = self.displayed_model().alerts().len();
+            if count == 0 {
+                self.state.selected_alert = 0;
+            } else if forward {
+                self.state.selected_alert = (self.state.selected_alert % count + 1) % count;
+            } else {
+                self.state.selected_alert = (self.state.selected_alert % count + count - 1) % count;
+            }
+            return;
+        }
+        self.step_gpu(forward);
+    }
+
+    fn activate_selection(&mut self) {
+        if self.state.view == ViewId::Alerts {
+            let alerts = self.displayed_model().alerts();
+            if let Some(alert) = alerts.get(
+                self.state
+                    .selected_alert
+                    .min(alerts.len().saturating_sub(1)),
+            ) {
+                let gpu_index = alert.gpu_index;
+                self.state.open_gpu(gpu_index);
+            }
+            return;
+        }
+        self.state.push_view(ViewId::Detail);
     }
 
     fn step_gpu(&mut self, forward: bool) {
@@ -470,7 +501,7 @@ mod tests {
             AppAction::SetProfiling(false)
         );
         assert!(!app.profiling_enabled());
-        app.on_profiling_result(&Ok(()));
+        app.on_profiling_result(false, &Ok(()));
         assert!(!app.profiling_enabled());
 
         assert_eq!(
@@ -478,7 +509,7 @@ mod tests {
             AppAction::SetProfiling(true)
         );
         assert!(app.profiling_enabled());
-        app.on_profiling_result(&Err(SourceError::HostEngineLost));
+        app.on_profiling_result(true, &Err(SourceError::HostEngineLost));
         assert!(!app.profiling_enabled());
 
         assert_eq!(
@@ -692,5 +723,31 @@ mod tests {
         assert_eq!(app.state().selected_gpu, 2);
         app.handle_key(key_press(KeyCode::Up));
         assert_eq!(app.state().selected_gpu, 5);
+    }
+
+    #[test]
+    fn alerts_view_steps_selected_alert_and_opens_its_gpu_on_enter() {
+        let (mut app, _) = warmed_app(Scenario::Train, 8, 70);
+        assert!(!app.displayed_model().alerts().is_empty());
+        let first_gpu = app.displayed_model().alerts()[0].gpu_index;
+        let second_gpu = app.displayed_model().alerts()[1].gpu_index;
+
+        app.state_mut().selected_gpu = 0;
+        app.handle_key(key_press(KeyCode::Char('a')));
+        assert_eq!(app.state().view, ViewId::Alerts);
+        assert_eq!(app.state().selected_alert, 0);
+
+        app.handle_key(key_press(KeyCode::Down));
+        assert_eq!(app.state().selected_alert, 1);
+        app.handle_key(key_press(KeyCode::Enter));
+        assert_eq!(app.state().view, ViewId::Detail);
+        assert_eq!(app.state().selected_gpu, second_gpu);
+
+        app.handle_key(key_press(KeyCode::Char('a')));
+        app.handle_key(key_press(KeyCode::Up));
+        assert_eq!(app.state().selected_alert, 0);
+        app.handle_key(key_press(KeyCode::Enter));
+        assert_eq!(app.state().view, ViewId::Detail);
+        assert_eq!(app.state().selected_gpu, first_gpu);
     }
 }

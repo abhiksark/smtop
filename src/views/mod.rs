@@ -45,6 +45,8 @@ pub struct ViewState {
     pub paused: bool,
     /// Formatted wall-clock readout (`"HH:MM:SS"`) rendered in the header.
     pub clock: String,
+    /// Highlighted alert index inside [`ViewId::Alerts`] (`0`-based).
+    pub selected_alert: usize,
 }
 
 impl Default for ViewState {
@@ -58,6 +60,7 @@ impl Default for ViewState {
             depth: ColorDepth::TrueColor,
             paused: false,
             clock: "00:00:00".to_owned(),
+            selected_alert: 0,
         }
     }
 }

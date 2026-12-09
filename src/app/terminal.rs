@@ -125,7 +125,9 @@ where
         while let Some(ev) = sampler.try_recv() {
             match ev {
                 SamplerEvent::Snapshot(snap) => app.ingest(*snap),
-                SamplerEvent::ProfilingResult(res) => app.on_profiling_result(&res),
+                SamplerEvent::ProfilingResult { requested, result } => {
+                    app.on_profiling_result(requested, &result);
+                }
             }
             dirty = true;
         }

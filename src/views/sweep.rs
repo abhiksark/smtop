@@ -484,6 +484,7 @@ fn assert_degraded_matrix(degraded: &Model, dcgm: DcgmStatus) {
                             paused: sel == 1,
                             clock: "23:59:59".to_owned(),
                             stack: vec![ViewId::Overview],
+                            selected_alert: 0,
                         };
                         for &(w, h) in &[(40, 10), (80, 24), (120, 36), (185, 48)] {
                             let frame = render_screen(degraded, &st, w, h);

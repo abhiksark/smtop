@@ -301,12 +301,12 @@ impl DcgmReader {
     /// Returns [`SourceError::HostEngineLost`] when currently disconnected from the host engine,
     /// or any [`SourceError`] returned while recreating profiling watches.
     pub fn set_profiling(&mut self, on: bool) -> Result<(), SourceError> {
-        self.profiling_enabled = on;
         let Some(active) = &mut self.session else {
             return Err(SourceError::HostEngineLost);
         };
 
         if !on {
+            self.profiling_enabled = false;
             if let Some(gw) = &mut active.gpu_watches {
                 gw.prof_watch = None;
                 gw.last_prof_retry = None;
@@ -318,9 +318,11 @@ impl DcgmReader {
         }
 
         let Some(gw) = &mut active.gpu_watches else {
+            self.profiling_enabled = true;
             return Ok(());
         };
         if gw.prof_watch.is_some() || active.all_prof_fields.is_empty() {
+            self.profiling_enabled = true;
             return Ok(());
         }
 
@@ -333,6 +335,7 @@ impl DcgmReader {
         .inspect_err(|_| {
             gw.last_prof_retry = Some(Instant::now());
         })?;
+        self.profiling_enabled = true;
         gw.prof_watch = Some(watch);
         gw.last_prof_retry = None;
 
@@ -917,23 +920,22 @@ fn build_nvlink_samples(
 
         let link_supported = !matches!(lane_out, Reading::Unsupported)
             || !matches!(lane_in, Reading::Unsupported)
-            || !matches!(flit_crc_errors, Reading::Unsupported)
-            || !matches!(data_crc_errors, Reading::Unsupported)
-            || !matches!(replay_errors, Reading::Unsupported)
-            || !matches!(recovery_errors, Reading::Unsupported);
+            || matches!(flit_crc_errors, Reading::Value(_))
+            || matches!(data_crc_errors, Reading::Value(_))
+            || matches!(replay_errors, Reading::Value(_))
+            || matches!(recovery_errors, Reading::Value(_));
         if link_supported {
             any_per_link_supported = true;
+            links.push(LinkSample {
+                link: lf.link,
+                tx_bytes_per_s: lane_out,
+                rx_bytes_per_s: lane_in,
+                flit_crc_errors,
+                data_crc_errors,
+                replay_errors,
+                recovery_errors,
+            });
         }
-
-        links.push(LinkSample {
-            link: lf.link,
-            tx_bytes_per_s: lane_out,
-            rx_bytes_per_s: lane_in,
-            flit_crc_errors,
-            data_crc_errors,
-            replay_errors,
-            recovery_errors,
-        });
     }
 
     if !any_per_link_supported {
@@ -1707,8 +1709,8 @@ mod tests {
         let t5 = t3 + Duration::from_secs(2);
         let (status, gpus) = reader.sample_at(t5);
         assert_eq!(connect_calls.load(Ordering::SeqCst), 3);
-        assert_eq!(status, DcgmStatus::ProfilingReleased);
-        assert_eq!(gpus[0].prof, Profiling::default());
+        assert_eq!(status, DcgmStatus::Connected);
+        assert_eq!(gpus[1].prof.sm_active, Reading::Value(0.82));
         assert_eq!(gpus[0].migs.len(), 1);
         assert_eq!(gpus[0].migs[0].profile, "");
         assert_eq!(gpus[0].migs[0].prof, Profiling::default());

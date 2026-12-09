@@ -71,6 +71,7 @@ impl Source for LiveSource {
         let taken_at = SystemTime::now();
         let (dcgm, mut gpus) = self.dcgm.sample();
         let processes = self.nvml.enrich(&mut gpus);
+        suppress_inactive_nvlink(&mut gpus);
 
         let pci_ids: Vec<&str> = gpus
             .iter()
@@ -105,6 +106,30 @@ pub(crate) fn read_hostname_from(root: &Path) -> String {
         }
     }
     "localhost".to_owned()
+}
+
+pub(crate) fn suppress_inactive_nvlink(gpus: &mut [crate::snapshot::GpuSample]) {
+    use crate::snapshot::Reading;
+
+    for gpu in gpus {
+        if gpu.nvml_visible && gpu.caps.nvlink_active_links.is_none() {
+            let has_positive_nvlink = matches!(gpu.nvlink_tx_bytes_per_s, Reading::Value(v) if v > 0.0)
+                || matches!(gpu.nvlink_rx_bytes_per_s, Reading::Value(v) if v > 0.0)
+                || gpu.links.iter().any(|l| {
+                    matches!(l.tx_bytes_per_s, Reading::Value(v) if v > 0.0)
+                        || matches!(l.rx_bytes_per_s, Reading::Value(v) if v > 0.0)
+                        || matches!(l.flit_crc_errors, Reading::Value(v) if v > 0)
+                        || matches!(l.data_crc_errors, Reading::Value(v) if v > 0)
+                        || matches!(l.replay_errors, Reading::Value(v) if v > 0)
+                        || matches!(l.recovery_errors, Reading::Value(v) if v > 0)
+                });
+            if !has_positive_nvlink {
+                gpu.links.clear();
+                gpu.nvlink_tx_bytes_per_s = Reading::Unsupported;
+                gpu.nvlink_rx_bytes_per_s = Reading::Unsupported;
+            }
+        }
+    }
 }
 
 pub(crate) fn extract_gpu_pids(processes: &ProcessList) -> Vec<u32> {
@@ -181,6 +206,46 @@ mod tests {
             },
         ]);
         assert_eq!(extract_gpu_pids(&listed), vec![4100, 4101]);
+    }
+
+    #[test]
+    fn suppress_inactive_nvlink_clears_zero_links_on_unbridged_pcie_cards() {
+        use crate::snapshot::{GpuSample, LinkSample};
+
+        let mut gpus = vec![
+            GpuSample {
+                index: 0,
+                nvml_visible: true,
+                nvlink_tx_bytes_per_s: Reading::Value(0.0),
+                nvlink_rx_bytes_per_s: Reading::Value(0.0),
+                links: vec![LinkSample {
+                    link: 0,
+                    tx_bytes_per_s: Reading::Value(0.0),
+                    rx_bytes_per_s: Reading::Value(0.0),
+                    flit_crc_errors: Reading::Value(0),
+                    data_crc_errors: Reading::Value(0),
+                    replay_errors: Reading::Value(0),
+                    recovery_errors: Reading::Value(0),
+                }],
+                ..GpuSample::default()
+            },
+            GpuSample {
+                index: 1,
+                nvml_visible: true,
+                nvlink_tx_bytes_per_s: Reading::Value(1000.0),
+                nvlink_rx_bytes_per_s: Reading::Value(0.0),
+                links: vec![LinkSample {
+                    link: 0,
+                    tx_bytes_per_s: Reading::Value(1000.0),
+                    ..LinkSample::default()
+                }],
+                ..GpuSample::default()
+            },
+        ];
+        suppress_inactive_nvlink(&mut gpus);
+        assert!(gpus[0].links.is_empty());
+        assert_eq!(gpus[0].nvlink_tx_bytes_per_s, Reading::Unsupported);
+        assert_eq!(gpus[1].links.len(), 1);
     }
 
     #[test]

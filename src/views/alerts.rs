@@ -40,18 +40,37 @@ pub(crate) fn render_alerts(
     } else if iw >= 4 {
         let wrap_w = iw.saturating_sub(4).max(1);
         let body_w = iw - 3;
-        for alert in alerts {
+        let sel_idx = ctx.state.selected_alert.min(alerts.len() - 1);
+        for (alert_idx, alert) in alerts.iter().enumerate() {
+            let is_sel = alert_idx == sel_idx;
             let level_fg = match alert.level {
                 AlertLevel::Bad => pal.bad,
                 AlertLevel::Warn => pal.warn,
             };
-            let marker_style = Style::new().fg(level_fg);
+            let mut marker_style = Style::new().fg(level_fg);
+            let mut row_style = if is_sel {
+                Style::new().fg(pal.bright).add_modifier(Modifier::BOLD)
+            } else {
+                text_style
+            };
+            if is_sel {
+                marker_style = marker_style.bg(pal.selected_bg);
+                row_style = row_style.bg(pal.selected_bg);
+            }
             let target = HitTarget::OpenGpu(alert.gpu_index);
             for (idx, wrapped) in word_wrap(&alert.long_text, wrap_w).into_iter().enumerate() {
-                let prefix = if idx == 0 { " \u{25b2} " } else { "   " };
+                let prefix = if idx == 0 {
+                    if is_sel {
+                        "\u{25b8}\u{25b2} "
+                    } else {
+                        " \u{25b2} "
+                    }
+                } else {
+                    "   "
+                };
                 lines.push(CellLine::new(vec![
                     CellSpan::new(prefix, marker_style).with_target(target),
-                    exact_span(&wrapped, body_w, text_style).with_target(target),
+                    exact_span(&wrapped, body_w, row_style).with_target(target),
                 ]));
             }
         }
@@ -60,7 +79,7 @@ pub(crate) fn render_alerts(
     lines.push(CellLine::default());
     if iw > 0 {
         for wrapped in word_wrap(
-            "Click an alert to open its GPU. Esc goes back.",
+            "Enter or click opens the alert's GPU. Esc goes back.",
             iw.saturating_sub(2).max(1),
         ) {
             lines.push(CellLine::new(vec![exact_span(

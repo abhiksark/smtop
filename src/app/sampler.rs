@@ -27,8 +27,13 @@ pub enum SamplerCmd {
 pub enum SamplerEvent {
     /// Newly collected node [`Snapshot`].
     Snapshot(Box<Snapshot>),
-    /// Outcome of a [`SamplerCmd::SetProfiling`] request.
-    ProfilingResult(Result<(), SourceError>),
+    /// Outcome of a [`SamplerCmd::SetProfiling`] request for `requested`.
+    ProfilingResult {
+        /// Desired profiling state sent in the request.
+        requested: bool,
+        /// Outcome returned by [`Source::set_profiling`].
+        result: Result<(), SourceError>,
+    },
 }
 
 /// Handle to the `"smtop-sampler"` worker thread; joins and tears down watches on [`Drop`].
@@ -124,7 +129,13 @@ fn sampler_loop(
             Ok(SamplerCmd::SetProfiling(on)) => {
                 let res = source.set_profiling(on);
                 let ok = res.is_ok();
-                if event_tx.send(SamplerEvent::ProfilingResult(res)).is_err() {
+                if event_tx
+                    .send(SamplerEvent::ProfilingResult {
+                        requested: on,
+                        result: res,
+                    })
+                    .is_err()
+                {
                     return;
                 }
                 if ok && !emit_sample(&mut *source, event_tx) {
@@ -267,7 +278,13 @@ mod tests {
         let prof_ev = sampler
             .recv_timeout(Duration::from_secs(2))
             .expect("ProfilingResult should arrive immediately");
-        assert!(matches!(prof_ev, SamplerEvent::ProfilingResult(Ok(()))));
+        assert!(matches!(
+            prof_ev,
+            SamplerEvent::ProfilingResult {
+                requested: false,
+                result: Ok(()),
+            }
+        ));
 
         let snap_ev = sampler
             .recv_timeout(Duration::from_secs(2))
@@ -313,8 +330,10 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut saw_err = false;
         while Instant::now() < deadline {
-            if let Some(SamplerEvent::ProfilingResult(Err(SourceError::HostEngineLost))) =
-                sampler.recv_timeout(Duration::from_millis(200))
+            if let Some(SamplerEvent::ProfilingResult {
+                requested: false,
+                result: Err(SourceError::HostEngineLost),
+            }) = sampler.recv_timeout(Duration::from_millis(200))
             {
                 saw_err = true;
                 break;

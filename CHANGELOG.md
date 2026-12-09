@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+### Added
+
+- `smtop doctor` checks that smtop's own DCGM calls work against the host engine.
+
 ### Changed
 
 - smtop is now licensed under Apache-2.0 only. Releases up to 0.1.0-alpha.1 remain available under MIT OR Apache-2.0.

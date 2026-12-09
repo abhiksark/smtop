@@ -19,6 +19,8 @@
     clippy::unreadable_literal
 )]
 mod sys;
+#[cfg_attr(not(test), expect(dead_code, reason = "read by the call layer"))]
+mod value;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]

@@ -272,11 +272,20 @@ pub fn write_report(p: &dyn Probe, out: &mut dyn Write) -> io::Result<()> {
     section(out, "nvlink", smi(&["nvlink", "-s"]))?;
     let profile = p.run("dcgmi", &["profile", "-l"], SHORT);
     // `dcgmi profile -l` is the host engine probe: when it fails, every field
-    // call would fail the same way, one slow call at a time.
+    // call would fail the same way, one slow call at a time. When it hangs,
+    // so would each group call, at 20 s apiece.
     let engine_up = profile.is_ok();
+    let engine_hung = profile
+        .as_ref()
+        .is_err_and(|reason| reason.starts_with("timed out"));
     section(out, "profiling groups", profile)?;
     for ids in DMON_GROUPS {
-        section(out, &format!("dmon {ids}"), dmon(p, ids, engine_up))?;
+        let result = if engine_hung {
+            Err("not sampled: dcgmi profile -l timed out".to_owned())
+        } else {
+            dmon(p, ids, engine_up)
+        };
+        section(out, &format!("dmon {ids}"), result)?;
     }
     section(out, "infiniband", Ok(infiniband(p)))?;
     section(out, "gpu processes", gpu_processes(p))?;
@@ -843,6 +852,18 @@ mod tests {
         // profiling groups and the six dmon groups
         assert_eq!(r.matches(&format!("(failed: {lost})")).count(), 7);
         assert!(!r.contains("trying each field"));
+    }
+
+    #[test]
+    fn dmon_groups_are_skipped_when_the_engine_hangs() {
+        let p = FakeProbe::empty().cmd_err("dcgmi profile -l", "timed out after 10 s");
+        let r = report(&p);
+        assert!(!p.calls.borrow().iter().any(|c| c.starts_with("dcgmi dmon")));
+        assert_eq!(
+            r.matches("(failed: not sampled: dcgmi profile -l timed out)")
+                .count(),
+            6
+        );
     }
 
     #[test]

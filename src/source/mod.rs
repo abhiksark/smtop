@@ -7,7 +7,10 @@
 pub mod dcgm;
 pub mod demo;
 pub mod host;
+pub mod live;
 pub mod nvml;
+
+pub use live::LiveSource;
 
 use crate::snapshot::Snapshot;
 

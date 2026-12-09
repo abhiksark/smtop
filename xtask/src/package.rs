@@ -186,8 +186,9 @@ mod tests {
         (bin, lic)
     }
 
+    /// An empty directory under `target/xtask-tests`; the next run reuses it.
     fn temp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("xtask-{name}-{}", std::process::id()));
+        let d = crate::root().join("target/xtask-tests").join(name);
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d

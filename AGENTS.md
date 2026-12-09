@@ -24,6 +24,8 @@ Rules for automated agents working in this repository. They match [CONTRIBUTING.
 - Write the failing test first.
 - Hold the coverage floors: 90% of lines and 80% of branches in the `smtop` crate.
 - Mark every test module `#[cfg_attr(coverage_nightly, coverage(off))]`, under `#[cfg(test)]`, so the floors measure library code and not tests.
+- The generated DCGM bindings (`src/source/dcgm/sys.rs`) and the call layer (`src/source/dcgm/api.rs`) are left out of coverage. Keep logic that can be tested without a GPU out of them.
+- Regenerate the bindings with `cargo xtask bindgen`, which needs libclang. Never edit `sys.rs` by hand.
 - Add no shell scripts. Automation is a `cargo xtask` subcommand.
 - A new dependency needs a reason in its pull request and must pass `cargo deny`. Prefer the standard library and crates already in the dependency tree.
 

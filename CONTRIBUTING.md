@@ -37,6 +37,8 @@ It runs formatting, clippy, tests, documentation, `cargo deny`, the file header 
 - Tests come first: write the failing test, then the code that passes it.
 - Coverage floors for the `smtop` crate are 90% of lines and 80% of branches. Keep `main.rs` to one line and put system access behind traits that tests can fake.
 - The floors measure library code, not tests. Mark every test module `#[cfg_attr(coverage_nightly, coverage(off))]`, under `#[cfg(test)]`.
+- The generated DCGM bindings (`src/source/dcgm/sys.rs`) and the call layer (`src/source/dcgm/api.rs`) are left out of coverage. Keep logic that can be tested without a GPU out of them.
+- Regenerate the bindings with `cargo xtask bindgen`, which needs libclang. Never edit `sys.rs` by hand.
 - The repository contains no shell scripts. Automation is a `cargo xtask` subcommand.
 - A new dependency needs a reason in its pull request and must pass `cargo deny`. Prefer the standard library and crates already in the dependency tree.
 

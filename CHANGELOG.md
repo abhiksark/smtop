@@ -14,6 +14,11 @@ The format is based on [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.
 
 - smtop is now licensed under Apache-2.0 only. Releases up to 0.1.0-alpha.1 remain available under MIT OR Apache-2.0.
 
+### Fixed
+
+- smtop no longer panics when it cannot write to standard error, and a failed write to standard output now prints the reason.
+- `smtop doctor` no longer spends two more minutes sampling field groups when the DCGM host engine does not answer.
+
 ## [0.1.0-alpha.1] - 2026-12-09
 
 ### Added

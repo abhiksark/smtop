@@ -19,6 +19,7 @@ pub mod model;
 pub mod snapshot;
 pub mod source;
 pub mod ui;
+pub mod views;
 
 /// Runs smtop with `args` against this node and returns the exit code.
 pub fn run<I, T>(args: I) -> u8

@@ -366,13 +366,18 @@ pub fn allocate_timeline(
 ///
 /// Sections claim rows in priority order:
 /// 1. Per-`GPU` links table (`gpu_count + 1 + border_cost`, capped at `body_height`).
-/// 2. Per-link vertical bars (`4 + border_cost` when `gpu_count > 1`).
+/// 2. Per-link vertical bars (`4 + border_cost` when `has_nvlink && gpu_count > 1`).
 /// 3. `NUMA` / `PCIe` / `NIC` topology (`(3 if gpu_count >= 8 else 2) + border_cost`).
 /// 4. Extra height for per-link bars (up to `4` rows).
 /// 5. Traffic history graphs (`rem` when `rem >= 2 + border_cost`); otherwise per-link bars
 ///    absorb any remaining rows.
 #[must_use]
-pub fn allocate_links(width: usize, body_height: usize, gpu_count: usize) -> LinksHeights {
+pub fn allocate_links(
+    width: usize,
+    body_height: usize,
+    gpu_count: usize,
+    has_nvlink: bool,
+) -> LinksHeights {
     let bordered = standard_view_bordered(width, body_height);
     let bc = border_cost(bordered);
     let table_rows = gpu_count
@@ -382,7 +387,7 @@ pub fn allocate_links(width: usize, body_height: usize, gpu_count: usize) -> Lin
     let mut rem = body_height - table_rows;
 
     let mut per_link_bars_rows = 0;
-    if gpu_count > 1 && rem >= 4 + bc {
+    if has_nvlink && gpu_count > 1 && rem >= 4 + bc {
         per_link_bars_rows = 4 + bc;
         rem -= per_link_bars_rows;
     }
@@ -616,7 +621,7 @@ mod tests {
 
     #[test]
     fn links_elastic_per_link_bars_and_traffic_history() {
-        let lk = allocate_links(120, 33, 8);
+        let lk = allocate_links(120, 33, 8, true);
         assert_eq!(
             lk,
             LinksHeights {
@@ -630,16 +635,23 @@ mod tests {
         assert_eq!(lk.total_rows(), 33);
 
         // When traffic_history does not fit (R = 3 < 2 + bc = 4), per_link_bars absorbs remainder.
-        let lk_absorb = allocate_links(120, 29, 8);
+        let lk_absorb = allocate_links(120, 29, 8, true);
         assert_eq!(lk_absorb.traffic_history_rows, 0);
         assert_eq!(lk_absorb.per_link_bars_rows, 13);
         assert_eq!(lk_absorb.total_rows(), 29);
 
         // Single GPU omits per_link_bars.
-        let lk1 = allocate_links(120, 25, 1);
+        let lk1 = allocate_links(120, 25, 1, false);
         assert_eq!(lk1.per_link_bars_rows, 0);
         assert_eq!(lk1.topology_rows, 4);
         assert_eq!(lk1.total_rows(), 25);
+
+        // Multi-GPU PCIe node (!has_nvlink) omits per_link_bars and expands traffic_history.
+        let lk_pcie = allocate_links(120, 33, 8, false);
+        assert_eq!(lk_pcie.per_link_bars_rows, 0);
+        assert_eq!(lk_pcie.topology_rows, 5);
+        assert_eq!(lk_pcie.traffic_history_rows, 17);
+        assert_eq!(lk_pcie.total_rows(), 33);
     }
 
     #[test]

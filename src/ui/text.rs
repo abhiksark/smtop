@@ -211,6 +211,8 @@ pub struct TitleSegment {
     pub style: Style,
     /// Higher ranks are dropped first when a title exceeds available width; `None` is kept.
     pub drop_rank: Option<u8>,
+    /// Optional mouse click target attached to this title segment.
+    pub target: Option<HitTarget>,
 }
 
 impl TitleSegment {
@@ -221,6 +223,7 @@ impl TitleSegment {
             text: text.into(),
             style,
             drop_rank,
+            target: None,
         }
     }
 
@@ -234,6 +237,13 @@ impl TitleSegment {
     #[must_use]
     pub fn droppable(text: impl Into<String>, style: Style, rank: u8) -> Self {
         Self::new(text, style, Some(rank))
+    }
+
+    /// Attaches an interactive mouse hit `target` to this title segment.
+    #[must_use]
+    pub const fn with_target(mut self, target: HitTarget) -> Self {
+        self.target = Some(target);
+        self
     }
 }
 
@@ -507,7 +517,14 @@ pub fn title_fit(segments: &[TitleSegment], max_width: usize, fallback_style: St
 
     CellLine::new(
         kept.into_iter()
-            .map(|seg| CellSpan::new(seg.text.clone(), seg.style))
+            .map(|seg| {
+                let span = CellSpan::new(seg.text.clone(), seg.style);
+                if let Some(target) = seg.target {
+                    span.with_target(target)
+                } else {
+                    span
+                }
+            })
             .collect(),
     )
 }
@@ -733,6 +750,21 @@ mod tests {
         assert_eq!(tiny.cell_width(), 8);
 
         assert!(title_fit(&segs, 0, title_st).is_empty());
+
+        let metric_segs = vec![
+            TitleSegment::keep("timeline ", title_st),
+            TitleSegment::keep("SM active (m)", title_st).with_target(HitTarget::TimelineMetric(0)),
+            TitleSegment::droppable(" Tensor", dim_st, 3).with_target(HitTarget::TimelineMetric(1)),
+        ];
+        let fitted_metrics = title_fit(&metric_segs, 40, title_st);
+        assert_eq!(
+            fitted_metrics.hit_at(10),
+            Some(HitTarget::TimelineMetric(0))
+        );
+        assert_eq!(
+            fitted_metrics.hit_at(24),
+            Some(HitTarget::TimelineMetric(1))
+        );
     }
 
     #[test]

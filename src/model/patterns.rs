@@ -223,6 +223,12 @@ fn detect_periodic_note(
     let checkpointing = mean_idle_disk > CHECKPOINT_DISK_MULTIPLIER * median_disk
         && mean_idle_disk > CHECKPOINT_MIN_DISK_BYTES_PER_S;
 
+    let subject = if gpu_count == 1 {
+        "The GPU idles".to_owned()
+    } else {
+        format!("All {gpu_count} job GPUs idle together")
+    };
+
     if checkpointing {
         Some(PatternNote {
             kind: PatternKind::Checkpointing {
@@ -230,7 +236,7 @@ fn detect_periodic_note(
                 period_secs,
             },
             text: format!(
-                "All {gpu_count} job GPUs idle together every ~{period_secs}s while disk writes spike: likely checkpointing."
+                "{subject} every ~{period_secs} s while disk writes spike: likely checkpointing."
             ),
         })
     } else {
@@ -239,7 +245,7 @@ fn detect_periodic_note(
                 gpu_count,
                 period_secs,
             },
-            text: format!("All {gpu_count} job GPUs idle together every ~{period_secs}s."),
+            text: format!("{subject} every ~{period_secs} s."),
         })
     }
 }
@@ -347,7 +353,13 @@ mod tests {
         );
         assert_eq!(
             note.text,
-            "All 2 job GPUs idle together every ~46s while disk writes spike: likely checkpointing."
+            "All 2 job GPUs idle together every ~46 s while disk writes spike: likely checkpointing."
+        );
+
+        let single = analyze_timeline(Some(4100), &[0], &[&g0], &disk_w, &[], 50);
+        assert_eq!(
+            single.note.unwrap().text,
+            "The GPU idles every ~46 s while disk writes spike: likely checkpointing."
         );
     }
 
@@ -373,7 +385,10 @@ mod tests {
                 period_secs: 30,
             }
         );
-        assert_eq!(note.text, "All 2 job GPUs idle together every ~30s.");
+        assert_eq!(note.text, "All 2 job GPUs idle together every ~30 s.");
+
+        let single_idle = analyze_timeline(Some(4100), &[0], &[&g0], &disk_w, &[], 40);
+        assert_eq!(single_idle.note.unwrap().text, "The GPU idles every ~30 s.");
 
         let mut busy = Ring::new();
         for _ in 0..80 {

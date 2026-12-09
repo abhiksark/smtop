@@ -367,23 +367,25 @@ mod tests {
             }
         }
 
-        // Links.
-        let lk = allocate_links(w, bh, gpu_count);
-        assert!(lk.total_rows() <= bh);
-        assert!(
-            bh - lk.total_rows() <= 3,
-            "links dead rows > 3 at w={w} h={h} gpus={gpu_count}: {lk:?}"
-        );
-        let lk_vis = lk.visible_table_rows();
-        assert!(lk_vis >= 1);
-        let lk_iw = inner_width(w, lk.bordered);
-        let lk_cols = fit_columns(links_columns(), lk_iw);
-        assert!(!lk_cols.is_empty());
-        assert!(lk_cols.iter().map(|c| c.width).sum::<usize>() <= lk_iw);
-        for &sel in &selections {
-            let st = window_start(gpu_count, lk_vis, sel);
-            let shown = lk_vis.min(gpu_count);
-            assert!((st..st + shown).contains(&sel));
+        // Links (both NVLink and multi-GPU PCIe / no-NVLink configurations).
+        for has_nvlink in [false, gpu_count > 1] {
+            let lk = allocate_links(w, bh, gpu_count, has_nvlink);
+            assert!(lk.total_rows() <= bh);
+            assert!(
+                bh - lk.total_rows() <= 3,
+                "links dead rows > 3 at w={w} h={h} gpus={gpu_count} nv={has_nvlink}: {lk:?}"
+            );
+            let lk_vis = lk.visible_table_rows();
+            assert!(lk_vis >= 1);
+            let lk_iw = inner_width(w, lk.bordered);
+            let lk_cols = fit_columns(links_columns(has_nvlink), lk_iw);
+            assert!(!lk_cols.is_empty());
+            assert!(lk_cols.iter().map(|c| c.width).sum::<usize>() <= lk_iw);
+            for &sel in &selections {
+                let st = window_start(gpu_count, lk_vis, sel);
+                let shown = lk_vis.min(gpu_count);
+                assert!((st..st + shown).contains(&sel));
+            }
         }
 
         // Processes.

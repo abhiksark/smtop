@@ -296,12 +296,19 @@ impl Model {
             state.hint = state.why.hint;
         }
 
-        let sm_medians: HashMap<u32, f32> = self
-            .gpus
-            .iter()
-            .filter_map(|g| g.medians.sm_active.map(|v| (g.index, v)))
-            .collect();
-        let outlier_set = jobs::detect_outliers(&mut self.jobs, &sm_medians);
+        let outlier_set = if matches!(
+            dcgm,
+            DcgmStatus::ProfilingPaused | DcgmStatus::ProfilingReleased
+        ) {
+            jobs::detect_outliers(&mut self.jobs, &HashMap::new())
+        } else {
+            let sm_medians: HashMap<u32, f32> = self
+                .gpus
+                .iter()
+                .filter_map(|g| g.medians.sm_active.map(|v| (g.index, v)))
+                .collect();
+            jobs::detect_outliers(&mut self.jobs, &sm_medians)
+        };
         for state in &mut self.gpus {
             state.is_outlier = outlier_set.contains(&state.index);
         }
@@ -1044,5 +1051,94 @@ mod tests {
             tl.note.unwrap().text,
             "GPU 6-7 stay dark: vllm serve holds memory but its GPUs are idle."
         );
+    }
+
+    #[test]
+    fn outliers_clear_immediately_when_profiling_is_released() {
+        let mut model = Model::new();
+        let procs = vec![
+            ProcInfo {
+                pid: 100,
+                ppid: 1,
+                comm: "torchrun".to_owned(),
+                ..ProcInfo::default()
+            },
+            ProcInfo {
+                pid: 101,
+                ppid: 100,
+                comm: "python".to_owned(),
+                ..ProcInfo::default()
+            },
+            ProcInfo {
+                pid: 102,
+                ppid: 100,
+                comm: "python".to_owned(),
+                ..ProcInfo::default()
+            },
+            ProcInfo {
+                pid: 103,
+                ppid: 100,
+                comm: "python".to_owned(),
+                ..ProcInfo::default()
+            },
+        ];
+        let listed = ProcessList::Listed(vec![
+            GpuProcess {
+                pid: 101,
+                gpu_uuid: "GPU-0".to_owned(),
+                gpu_instance: None,
+                used_bytes: Some(10 * GIB),
+                share: None,
+            },
+            GpuProcess {
+                pid: 102,
+                gpu_uuid: "GPU-1".to_owned(),
+                gpu_instance: None,
+                used_bytes: Some(10 * GIB),
+                share: None,
+            },
+            GpuProcess {
+                pid: 103,
+                gpu_uuid: "GPU-2".to_owned(),
+                gpu_instance: None,
+                used_bytes: Some(10 * GIB),
+                share: None,
+            },
+        ]);
+        let mut g0 = base_gpu(0);
+        g0.prof.sm_active = Reading::Value(0.85);
+        let mut g1 = base_gpu(1);
+        g1.prof.sm_active = Reading::Value(0.86);
+        let mut g2 = base_gpu(2);
+        g2.prof.sm_active = Reading::Value(0.40);
+
+        model.ingest(Snapshot {
+            taken_at: at_sec(0),
+            dcgm: DcgmStatus::Connected,
+            hostname: "train-01".to_owned(),
+            gpus: vec![g0.clone(), g1.clone(), g2.clone()],
+            processes: listed.clone(),
+            host: HostSample {
+                procs: procs.clone(),
+                ..HostSample::default()
+            },
+        });
+        assert!(model.gpu(2).unwrap().is_outlier);
+
+        g0.prof = Profiling::default();
+        g1.prof = Profiling::default();
+        g2.prof = Profiling::default();
+        model.ingest(Snapshot {
+            taken_at: at_sec(1),
+            dcgm: DcgmStatus::ProfilingReleased,
+            hostname: "train-01".to_owned(),
+            gpus: vec![g0, g1, g2],
+            processes: listed,
+            host: HostSample {
+                procs,
+                ..HostSample::default()
+            },
+        });
+        assert!(!model.gpu(2).unwrap().is_outlier);
     }
 }

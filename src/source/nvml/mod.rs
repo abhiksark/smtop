@@ -11,6 +11,9 @@
 //! `MIG` slice framebuffer memory, and running compute processes with the
 //! driver's per-process utilization share.
 
+// nvml-wrapper 0.13 does not expose a safe wrapper for nvmlDeviceGetGpuInstanceId on Device.
+#![allow(unsafe_code)]
+
 use std::collections::HashMap;
 use std::fmt;
 
@@ -109,6 +112,18 @@ impl DeviceOps for nvml_wrapper::Device<'_> {
 
     fn mig_device_by_index(&self, index: u32) -> BoxedDevice<'_> {
         Self::mig_device_by_index(self, index).map(|dev| Box::new(dev) as Box<dyn DeviceOps + '_>)
+    }
+
+    fn gpu_instance_id(&self) -> Option<u32> {
+        let mut id: std::os::raw::c_uint = 0;
+        // SAFETY: `self.handle()` is a live `nvmlDevice_t` borrowed from `self.nvml()`,
+        // and `&raw mut id` points to a valid initialized `c_uint` for the duration of the call.
+        let res = unsafe {
+            self.nvml()
+                .lib()
+                .nvmlDeviceGetGpuInstanceId(self.handle(), &raw mut id)
+        };
+        (res == 0).then_some(id)
     }
 }
 
@@ -361,7 +376,7 @@ fn collect_device_processes(
         .map(|proc_info| GpuProcess {
             pid: proc_info.pid,
             gpu_uuid: gpu_uuid.to_owned(),
-            gpu_instance,
+            gpu_instance: gpu_instance.or(proc_info.gpu_instance_id),
             used_bytes: match proc_info.used_gpu_memory {
                 UsedGpuMemory::Used(bytes) => Some(bytes),
                 UsedGpuMemory::Unavailable => None,
@@ -427,7 +442,10 @@ fn enrich_mig(
         let slice_procs =
             collect_device_processes(mig_dev.as_ref(), &gpu.uuid, Some(gi_id), shares);
         for proc_entry in slice_procs {
-            gpu_procs.retain(|gp| !(gp.pid == proc_entry.pid && gp.gpu_instance.is_none()));
+            gpu_procs.retain(|gp| {
+                !(gp.pid == proc_entry.pid
+                    && (gp.gpu_instance.is_none() || gp.gpu_instance == Some(gi_id)))
+            });
             gpu_procs.push(proc_entry);
         }
     }
@@ -1530,5 +1548,42 @@ mod tests {
     fn init_never_panics() {
         let reader = NvmlReader::init();
         let _ = reader.is_available();
+    }
+
+    #[test]
+    fn parent_process_gpu_instance_id_is_preserved_and_deduped_against_mig_slice() {
+        let mut mig_gpu = FakeGpu::h100("GPU-MIG-GI");
+        mig_gpu.processes = Ok(vec![ProcessInfo {
+            pid: 777,
+            used_gpu_memory: UsedGpuMemory::Used(10 * GIB),
+            gpu_instance_id: Some(3),
+            compute_instance_id: Some(0),
+        }]);
+        mig_gpu.mig_slots = vec![Ok(FakeMigSlot::Custom(FakeMig {
+            gpu_instance: Some(3),
+            name: Ok("NVIDIA H100 80GB HBM3 MIG 2g.20gb".to_owned()),
+            memory: Some((20 * GIB, 10 * GIB)),
+            processes: Ok(vec![ProcessInfo {
+                pid: 777,
+                used_gpu_memory: UsedGpuMemory::Used(10 * GIB),
+                gpu_instance_id: Some(3),
+                compute_instance_id: Some(0),
+            }]),
+        }))];
+
+        let mut reader = reader_with(FakeBackend::new(vec![mig_gpu]));
+        let mut gpus = vec![dcgm_gpu(0, "GPU-MIG-GI", "NVIDIA H100 80GB HBM3")];
+        let procs = reader.enrich(&mut gpus);
+
+        assert_eq!(
+            procs,
+            ProcessList::Listed(vec![GpuProcess {
+                pid: 777,
+                gpu_uuid: "GPU-MIG-GI".to_owned(),
+                gpu_instance: Some(3),
+                used_bytes: Some(10 * GIB),
+                share: None,
+            }])
+        );
     }
 }

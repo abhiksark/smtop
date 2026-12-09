@@ -7,6 +7,12 @@
 // DCGM is a C library loaded at runtime and reached through FFI.
 #![allow(unsafe_code)]
 
+use std::collections::HashMap;
+
+use crate::source::SourceError;
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod api;
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[allow(
     non_camel_case_types,
@@ -19,13 +25,113 @@
     clippy::unreadable_literal
 )]
 mod sys;
-#[cfg_attr(not(test), expect(dead_code, reason = "read by the call layer"))]
 mod value;
+
+pub(crate) use api::check;
+use value::{FieldReading, Value};
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "DCGM field IDs fit in u16, which dcgmFieldGroupCreate takes"
+)]
+const FI_DEV_NAME: u16 = sys::DCGM_FI_DEV_NAME as u16;
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "DCGM field IDs fit in u16, which dcgmFieldGroupCreate takes"
+)]
+const FI_DEV_GPU_UTIL: u16 = sys::DCGM_FI_DEV_GPU_UTIL as u16;
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "DCGM field IDs fit in u16, which dcgmFieldGroupCreate takes"
+)]
+const FI_PROF_SM_ACTIVE: u16 = sys::DCGM_FI_PROF_SM_ACTIVE as u16;
+
+/// Fields watched by [`check`] to verify device metadata, utilization and profiling.
+pub(crate) const CHECK_FIELDS: [u16; 3] = [FI_DEV_NAME, FI_DEV_GPU_UTIL, FI_PROF_SM_ACTIVE];
+
+/// Maps a `dcgmConnect_v2` return code and its error string to [`SourceError`].
+pub(crate) fn connect_error(code: i32, text: &str) -> SourceError {
+    match code {
+        sys::DCGM_ST_CONNECTION_NOT_VALID | sys::DCGM_ST_TIMEOUT => {
+            SourceError::HostEngineUnreachable
+        }
+        sys::DCGM_ST_VER_MISMATCH => SourceError::Other(
+            "The DCGM host engine does not accept smtop's DCGM 4.5 API version. \
+             Please report this with the output of smtop doctor."
+                .to_owned(),
+        ),
+        _ => SourceError::Other(format!("DCGM connect failed: {text} ({code})")),
+    }
+}
+
+/// Formats any other failing DCGM C call with its function name, text and code.
+pub(crate) fn call_error(call: &str, code: i32, text: &str) -> SourceError {
+    SourceError::Other(format!("DCGM {call} failed: {text} ({code})"))
+}
+
+/// Extracts the `version` value from DCGM's `key:value;` build string.
+pub(crate) fn build_version(raw: &str) -> Option<&str> {
+    raw.split(';')
+        .find_map(|pair| pair.strip_prefix("version:"))
+        .filter(|v| !v.is_empty())
+}
+
+/// Returns whether at least one `DCGM_FI_PROF_SM_ACTIVE` reading exists and none is [`Value::Blank`].
+pub(crate) fn sm_active_ready(readings: &[FieldReading]) -> bool {
+    let mut saw_any = false;
+    for r in readings {
+        if r.field == FI_PROF_SM_ACTIVE {
+            if r.value == Value::Blank {
+                return false;
+            }
+            saw_any = true;
+        }
+    }
+    saw_any
+}
+
+/// Formats the `smtop doctor` summary of the loaded library, host engine and per-GPU readings.
+pub(crate) fn check_report(
+    lib: &str,
+    engine: &str,
+    gpus: &[u32],
+    readings: &[FieldReading],
+) -> String {
+    let lib_ver = build_version(lib).unwrap_or("unknown");
+    let engine_ver = build_version(engine).unwrap_or("unknown");
+    let mut ids = gpus.to_vec();
+    ids.sort_unstable();
+
+    let by_key: HashMap<(u32, u16), &Value> = readings
+        .iter()
+        .map(|r| ((r.gpu, r.field), &r.value))
+        .collect();
+
+    let mut lines = Vec::with_capacity(ids.len() + 1);
+    lines.push(format!(
+        "smtop's DCGM 4.5.2 bindings: libdcgm {lib_ver}, host engine {engine_ver}; {} GPUs",
+        ids.len()
+    ));
+    for gpu in ids {
+        let show = |field: u16| {
+            by_key
+                .get(&(gpu, field))
+                .map_or_else(|| "missing".to_owned(), ToString::to_string)
+        };
+        lines.push(format!(
+            "GPU {gpu}: {}, gpu_util {}, sm_active {}",
+            show(FI_DEV_NAME),
+            show(FI_DEV_GPU_UTIL),
+            show(FI_PROF_SM_ACTIVE)
+        ));
+    }
+    lines.join("\n")
+}
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use super::sys;
+    use super::*;
 
     #[test]
     fn field_ids_match_the_dcgm_headers() {
@@ -46,5 +152,136 @@ mod tests {
         assert_eq!(sys::dcgmFieldValue_version2, size | (2 << 24));
         let size = u32::try_from(std::mem::size_of::<sys::dcgmConnectV2Params_v2>()).unwrap();
         assert_eq!(sys::dcgmConnectV2Params_version2, size | (2 << 24));
+    }
+
+    fn reading(gpu: u32, field: u32, val: Value) -> FieldReading {
+        FieldReading {
+            gpu,
+            field: u16::try_from(field).unwrap(),
+            value: val,
+        }
+    }
+
+    #[test]
+    fn connect_error_maps_unreachable() {
+        assert!(matches!(
+            connect_error(sys::DCGM_ST_CONNECTION_NOT_VALID, "not valid"),
+            SourceError::HostEngineUnreachable
+        ));
+        assert!(matches!(
+            connect_error(sys::DCGM_ST_TIMEOUT, "timed out"),
+            SourceError::HostEngineUnreachable
+        ));
+    }
+
+    #[test]
+    fn connect_error_names_a_version_mismatch() {
+        let err = connect_error(sys::DCGM_ST_VER_MISMATCH, "version mismatch");
+        assert!(err.to_string().contains("4.5 API version"));
+        assert!(err.to_string().contains("smtop doctor"));
+    }
+
+    #[test]
+    fn connect_error_keeps_other_codes() {
+        let err = connect_error(sys::DCGM_ST_GENERIC_ERROR, "generic");
+        assert_eq!(err.to_string(), "DCGM connect failed: generic (-3)");
+    }
+
+    #[test]
+    fn call_error_names_the_call_and_code() {
+        let err = call_error("dcgmEntitiesGetLatestValues", -12, "x");
+        let msg = err.to_string();
+        assert!(msg.contains("dcgmEntitiesGetLatestValues"));
+        assert!(msg.contains("(-12)"));
+        assert_eq!(msg, "DCGM dcgmEntitiesGetLatestValues failed: x (-12)");
+    }
+
+    #[test]
+    fn build_version_reads_the_version_key() {
+        assert_eq!(
+            build_version("version:4.5.2;arch:x86_64;buildid:12;"),
+            Some("4.5.2")
+        );
+        assert_eq!(build_version("arch:x86_64;version:4.8.0"), Some("4.8.0"));
+    }
+
+    #[test]
+    fn build_version_without_the_key_is_none() {
+        assert_eq!(build_version(""), None);
+        assert_eq!(build_version("arch:x86_64;other_version:1.0;"), None);
+        assert_eq!(build_version("version:;arch:x86_64"), None);
+    }
+
+    #[test]
+    fn sm_active_ready_waits_for_every_gpu() {
+        assert!(!sm_active_ready(&[]));
+        assert!(!sm_active_ready(&[reading(
+            0,
+            sys::DCGM_FI_DEV_NAME,
+            Value::Str("A6000".into()),
+        )]));
+        assert!(!sm_active_ready(&[
+            reading(0, sys::DCGM_FI_PROF_SM_ACTIVE, Value::Float(0.4)),
+            reading(1, sys::DCGM_FI_PROF_SM_ACTIVE, Value::Blank),
+        ]));
+        assert!(sm_active_ready(&[
+            reading(0, sys::DCGM_FI_PROF_SM_ACTIVE, Value::Float(0.4)),
+            reading(1, sys::DCGM_FI_PROF_SM_ACTIVE, Value::Float(0.1)),
+        ]));
+    }
+
+    #[test]
+    fn check_report_lists_gpus_in_order() {
+        let readings = [
+            reading(2, sys::DCGM_FI_DEV_NAME, Value::Str("H100".into())),
+            reading(2, sys::DCGM_FI_DEV_GPU_UTIL, Value::Int(80)),
+            reading(2, sys::DCGM_FI_PROF_SM_ACTIVE, Value::Float(0.625)),
+            reading(0, sys::DCGM_FI_DEV_NAME, Value::Str("H100".into())),
+            reading(0, sys::DCGM_FI_DEV_GPU_UTIL, Value::Int(10)),
+            reading(0, sys::DCGM_FI_PROF_SM_ACTIVE, Value::Float(0.05)),
+        ];
+        let text = check_report(
+            "version:4.5.2;arch:x86_64",
+            "arch:x86_64;version:4.8.0;",
+            &[2, 0],
+            &readings,
+        );
+        assert_eq!(
+            text,
+            "smtop's DCGM 4.5.2 bindings: libdcgm 4.5.2, host engine 4.8.0; 2 GPUs\n\
+             GPU 0: H100, gpu_util 10, sm_active 0.050\n\
+             GPU 2: H100, gpu_util 80, sm_active 0.625"
+        );
+    }
+
+    #[test]
+    fn check_report_groups_shuffled_readings_by_gpu() {
+        let readings = [
+            reading(1, sys::DCGM_FI_PROF_SM_ACTIVE, Value::Float(0.75)),
+            reading(0, sys::DCGM_FI_DEV_GPU_UTIL, Value::Int(25)),
+            reading(1, sys::DCGM_FI_DEV_NAME, Value::Str("GPU-B".into())),
+            reading(0, sys::DCGM_FI_PROF_SM_ACTIVE, Value::Float(0.125)),
+            reading(1, sys::DCGM_FI_DEV_GPU_UTIL, Value::Int(90)),
+            reading(0, sys::DCGM_FI_DEV_NAME, Value::Str("GPU-A".into())),
+        ];
+        let text = check_report("version:4.5.2;", "version:4.5.2;", &[1, 0], &readings);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[1], "GPU 0: GPU-A, gpu_util 25, sm_active 0.125");
+        assert_eq!(lines[2], "GPU 1: GPU-B, gpu_util 90, sm_active 0.750");
+    }
+
+    #[test]
+    fn check_report_marks_missing_readings() {
+        let readings = [reading(
+            0,
+            sys::DCGM_FI_DEV_NAME,
+            Value::Str("RTX A6000".into()),
+        )];
+        let text = check_report("", "arch:x86_64", &[0], &readings);
+        assert_eq!(
+            text,
+            "smtop's DCGM 4.5.2 bindings: libdcgm unknown, host engine unknown; 1 GPUs\n\
+             GPU 0: RTX A6000, gpu_util missing, sm_active missing"
+        );
     }
 }

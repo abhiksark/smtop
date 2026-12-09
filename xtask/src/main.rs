@@ -4,6 +4,8 @@
 
 //! Repository tasks, run as `cargo xtask <command>`.
 
+#[cfg(feature = "bindgen")]
+mod bindgen;
 mod coverage;
 mod glibc;
 mod headers;
@@ -24,7 +26,7 @@ const CI: [&str; 7] = [
 ];
 
 const USAGE: &str = "usage: cargo xtask <fmt|clippy|test|doc|deny|headers|coverage|ci|\
-glibc-check <binary>|package <binary> <tag> <out-dir>>";
+bindgen|glibc-check <binary>|package <binary> <tag> <out-dir>>";
 
 /// A cargo invocation: arguments plus extra environment.
 struct Cargo {
@@ -124,6 +126,25 @@ fn coverage() -> Result<(), String> {
     coverage::check(&json, MIN_LINES, MIN_BRANCHES)
 }
 
+/// The `cargo` arguments that rerun `xtask bindgen` with the `bindgen` feature on.
+#[cfg_attr(
+    all(feature = "bindgen", not(test)),
+    expect(dead_code, reason = "only called when the bindgen feature is off")
+)]
+const fn bindgen_rerun_args() -> [&'static str; 9] {
+    [
+        "run",
+        "--quiet",
+        "--locked",
+        "--package",
+        "xtask",
+        "--features",
+        "bindgen",
+        "--",
+        "bindgen",
+    ]
+}
+
 fn run_one(name: &str, rest: &[String]) -> Result<(), String> {
     if rest.is_empty()
         && let Some(step) = cargo_step(name)
@@ -135,6 +156,18 @@ fn run_one(name: &str, rest: &[String]) -> Result<(), String> {
     match (name, rest) {
         ("headers", []) => headers::run(&root()),
         ("coverage", []) => coverage(),
+        ("bindgen", []) => {
+            #[cfg(feature = "bindgen")]
+            {
+                bindgen::run(&root())
+            }
+            #[cfg(not(feature = "bindgen"))]
+            {
+                let mut cmd = Command::new("cargo");
+                cmd.args(bindgen_rerun_args());
+                exec(cmd)
+            }
+        }
         ("ci", []) => {
             for step in CI {
                 eprintln!("xtask ci: {step}");
@@ -221,6 +254,29 @@ mod tests {
     #[test]
     fn cargo_steps_reject_extra_arguments() {
         assert!(run_one("fmt", &["src".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn bindgen_without_the_feature_reruns_cargo_with_it() {
+        assert_eq!(
+            bindgen_rerun_args(),
+            [
+                "run",
+                "--quiet",
+                "--locked",
+                "--package",
+                "xtask",
+                "--features",
+                "bindgen",
+                "--",
+                "bindgen",
+            ]
+        );
+    }
+
+    #[test]
+    fn bindgen_rejects_extra_arguments() {
+        assert!(run_one("bindgen", &["x".to_owned()]).is_err());
     }
 
     #[test]

@@ -6,6 +6,10 @@
 
 A terminal monitor for NVIDIA datacenter GPUs (A100, H100, B200) that shows how much of each chip is doing work, not only whether it is busy.
 
+![smtop Overview showing activity, bandwidth, and memory across eight simulated H100 GPUs, with alerts and history for a training job](docs/screenshots/overview.png)
+
+*Overview from the built-in training demo.* [See the other views](#screenshots).
+
 ## Why smtop
 
 The "GPU utilization" figure reported by `nvidia-smi` and `nvtop` says only that at least one kernel ran during the sample period. It does not say how much of the GPU did useful work, so a node can report 100% utilization while most of its streaming multiprocessors or tensor cores sit idle.
@@ -85,6 +89,28 @@ Each release on [GitHub Releases](https://github.com/abhiksark/smtop/releases) p
 3. Unpack it: `tar xzf smtop-<tag>-x86_64-unknown-linux-gnu.tar.gz`
 4. Enter its directory: `cd smtop-<tag>-x86_64-unknown-linux-gnu`
 5. Run `./smtop` on a GPU node, `./smtop --demo` without a GPU, or `./smtop doctor` for a node report.
+
+## Screenshots
+
+These captures use synthetic metrics from the built-in `train` and `infer` demos.
+
+### Timeline
+
+Compare SM activity across GPUs and correlate drops with host activity.
+
+![smtop Timeline showing synchronized drops in SM activity across eight GPUs alongside CPU, disk, and network history](docs/screenshots/timeline.png)
+
+### Links
+
+Inspect NVLink throughput, per-link utilization, PCIe and NIC traffic, and host topology.
+
+![smtop Links showing GPU transmit and receive rates, a per-link NVLink chart, and NUMA topology](docs/screenshots/links.png)
+
+### Processes
+
+See which inference jobs and worker processes are using each GPU.
+
+![smtop Processes showing grouped inference replicas and the GPU memory used by their workers](docs/screenshots/processes.png)
 
 ## Contributing
 

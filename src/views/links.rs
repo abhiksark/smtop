@@ -643,12 +643,88 @@ fn matching_nics_for_group<'a>(
     }
 }
 
-fn build_topology_numa_lines(ctx: &RenderCtx<'_>, iw: usize) -> Vec<CellLine> {
-    let pal = ctx.palette;
+struct NumaSwitchGroup<'a> {
+    sw_num: Option<usize>,
+    gpus: Vec<u32>,
+    nics: Vec<&'a str>,
+}
+
+fn format_numa_topology_line(
+    numa_opt: Option<u32>,
+    groups: &[NumaSwitchGroup<'_>],
+    selected_gpu: u32,
+    long_form: bool,
+    pal: &Palette,
+) -> CellLine {
     let dim_style = Style::new().fg(pal.dim);
     let text_style = Style::new().fg(pal.text);
     let accent_bold = Style::new().fg(pal.accent).add_modifier(Modifier::BOLD);
-    let long_form = iw >= 89;
+
+    let mut spans = vec![CellSpan::new(
+        numa_opt.map_or_else(|| " NUMA ?  ".to_owned(), |n| format!(" NUMA {n}  ")),
+        dim_style,
+    )];
+
+    for (group_idx, group) in groups.iter().enumerate() {
+        if group_idx > 0 {
+            let ends_with_space = spans.last().is_some_and(|s| s.text.ends_with(' '));
+            spans.push(CellSpan::new(
+                if ends_with_space { "  " } else { "   " },
+                dim_style,
+            ));
+        }
+
+        for (i, &g_idx) in group.gpus.iter().enumerate() {
+            let is_sel = g_idx == selected_gpu;
+            let trailing = if i + 1 < group.gpus.len()
+                || (long_form && group.sw_num.is_some())
+                || !group.nics.is_empty()
+            {
+                " "
+            } else {
+                ""
+            };
+            spans.push(
+                CellSpan::new(
+                    format!("GPU{g_idx}{trailing}"),
+                    if is_sel { accent_bold } else { text_style },
+                )
+                .with_target(HitTarget::GpuRow(g_idx)),
+            );
+        }
+
+        if let Some(sw_num) = group.sw_num {
+            if long_form {
+                let sw_txt = if group.nics.is_empty() {
+                    format!("\u{2500} PCIe sw {sw_num}")
+                } else {
+                    format!("\u{2500} PCIe sw {sw_num} \u{2500} ")
+                };
+                spans.push(CellSpan::new(sw_txt, dim_style));
+            } else if !group.nics.is_empty() {
+                spans.push(CellSpan::new("\u{2192} ", dim_style));
+            }
+        } else if !group.nics.is_empty() {
+            spans.push(CellSpan::new("\u{2192} ", dim_style));
+        }
+
+        if !group.nics.is_empty() {
+            let nic_txt = if long_form {
+                group.nics.join(" ")
+            } else {
+                compress_nic_names(&group.nics)
+            };
+            spans.push(CellSpan::new(nic_txt, text_style));
+        }
+    }
+
+    CellLine::new(spans)
+}
+
+fn build_topology_numa_lines(ctx: &RenderCtx<'_>, iw: usize) -> Vec<CellLine> {
+    let pal = ctx.palette;
+    let text_style = Style::new().fg(pal.text);
+    let try_long_form = iw >= 86;
 
     let Some(snap) = ctx.model.latest_snapshot() else {
         return Vec::new();
@@ -674,73 +750,42 @@ fn build_topology_numa_lines(ctx: &RenderCtx<'_>, iw: usize) -> Vec<CellLine> {
     let mut out = Vec::with_capacity(by_numa.len());
 
     for (numa_opt, entries) in by_numa {
-        let mut spans = vec![CellSpan::new(
-            numa_opt.map_or_else(|| " NUMA ?  ".to_owned(), |n| format!(" NUMA {n}  ")),
-            dim_style,
-        )];
-
-        let mut groups: Vec<(Option<String>, Vec<u32>)> = Vec::new();
+        let mut raw_groups: Vec<(Option<String>, Vec<u32>)> = Vec::new();
         for (g_idx, sw_opt) in entries {
-            if let Some(pos) = groups.iter().position(|(s, _)| s.is_some() && *s == sw_opt) {
-                groups[pos].1.push(g_idx);
+            if let Some(pos) = raw_groups
+                .iter()
+                .position(|(s, _)| s.is_some() && *s == sw_opt)
+            {
+                raw_groups[pos].1.push(g_idx);
             } else if sw_opt.is_none()
-                && let Some(last) = groups.last_mut()
+                && let Some(last) = raw_groups.last_mut()
                 && last.0.is_none()
             {
                 last.1.push(g_idx);
             } else {
-                groups.push((sw_opt, vec![g_idx]));
+                raw_groups.push((sw_opt, vec![g_idx]));
             }
         }
 
-        for (sw_opt, group_gpus) in groups {
-            for &g_idx in &group_gpus {
-                let is_sel = g_idx == ctx.selected_gpu;
-                spans.push(
-                    CellSpan::new(
-                        format!("GPU{g_idx} "),
-                        if is_sel { accent_bold } else { text_style },
-                    )
-                    .with_target(HitTarget::GpuRow(g_idx)),
-                );
-            }
-
-            let nics = matching_nics_for_group(snap, numa_opt, sw_opt.as_deref());
-            if let Some(sw) = sw_opt {
-                let sw_num = switch_ids.iter().position(|s| *s == sw).unwrap_or_else(|| {
-                    switch_ids.push(sw);
-                    switch_ids.len() - 1
+        let groups: Vec<NumaSwitchGroup<'_>> = raw_groups
+            .into_iter()
+            .map(|(sw_opt, gpus)| {
+                let nics = matching_nics_for_group(snap, numa_opt, sw_opt.as_deref());
+                let sw_num = sw_opt.map(|sw| {
+                    switch_ids.iter().position(|s| *s == sw).unwrap_or_else(|| {
+                        switch_ids.push(sw);
+                        switch_ids.len() - 1
+                    })
                 });
-                if long_form {
-                    if nics.is_empty() {
-                        spans.push(CellSpan::new(
-                            format!("\u{2500} PCIe sw {sw_num}   "),
-                            dim_style,
-                        ));
-                    } else {
-                        spans.push(CellSpan::new(
-                            format!("\u{2500} PCIe sw {sw_num} \u{2500} "),
-                            dim_style,
-                        ));
-                    }
-                } else if !nics.is_empty() {
-                    spans.push(CellSpan::new("\u{2192} ", dim_style));
-                }
-            } else if !nics.is_empty() {
-                spans.push(CellSpan::new("\u{2192} ", dim_style));
-            }
+                NumaSwitchGroup { sw_num, gpus, nics }
+            })
+            .collect();
 
-            if !nics.is_empty() {
-                let nic_txt = if long_form {
-                    format!("{}   ", nics.join(" "))
-                } else {
-                    format!("{}   ", compress_nic_names(&nics))
-                };
-                spans.push(CellSpan::new(nic_txt, text_style));
-            }
+        let mut line =
+            format_numa_topology_line(numa_opt, &groups, ctx.selected_gpu, try_long_form, &pal);
+        if try_long_form && line.cell_width() > iw {
+            line = format_numa_topology_line(numa_opt, &groups, ctx.selected_gpu, false, &pal);
         }
-
-        let line = CellLine::new(spans);
         if line.cell_width() <= iw {
             out.push(line);
         } else {
@@ -1079,8 +1124,79 @@ mod tests {
             panic!("NUMA 0 topology line not found");
         };
 
-        assert!(numa_line.contains("GPU0 GPU1 \u{2500} PCIe sw 0 \u{2500} mlx5_0"));
-        assert!(numa_line.contains("GPU2 \u{2500} PCIe sw 1"));
+        assert!(
+            numa_line
+                .contains("GPU0 GPU1 \u{2500} PCIe sw 0 \u{2500} mlx5_0   GPU2 \u{2500} PCIe sw 1")
+        );
         assert!(!numa_line.contains("PCIe sw 1 \u{2500}"));
+    }
+
+    #[test]
+    fn topology_lines_fall_back_from_long_form_to_short_form_when_nics_overflow_width() {
+        let snap = Snapshot {
+            gpus: (0..4)
+                .map(|i| GpuSample {
+                    index: i,
+                    pci_bus_id: format!("0000:0{i}:00.0"),
+                    ..GpuSample::default()
+                })
+                .collect(),
+            host: HostSample {
+                nics: [
+                    "enp21s0f0np0",
+                    "enp24s0f0np0",
+                    "enp71s0f0np0",
+                    "enp74s0f0np0",
+                ]
+                .into_iter()
+                .map(|name| NicSample {
+                    name: name.to_owned(),
+                    ..NicSample::default()
+                })
+                .collect(),
+                topology: Topology {
+                    gpus: (0..4)
+                        .map(|i| TopoEntry {
+                            id: format!("0000:0{i}:00.0"),
+                            numa_node: Some(0),
+                            switch: Some(format!("sw-{}", i / 2)),
+                        })
+                        .collect(),
+                    nics: [
+                        ("enp21s0f0np0", "sw-0"),
+                        ("enp24s0f0np0", "sw-0"),
+                        ("enp71s0f0np0", "sw-1"),
+                        ("enp74s0f0np0", "sw-1"),
+                    ]
+                    .into_iter()
+                    .map(|(id, sw)| TopoEntry {
+                        id: id.to_owned(),
+                        numa_node: Some(0),
+                        switch: Some(sw.to_owned()),
+                    })
+                    .collect(),
+                },
+                ..HostSample::default()
+            },
+            ..Snapshot::default()
+        };
+
+        let mut model = Model::new();
+        model.ingest(snap);
+        let state = ViewState {
+            view: crate::views::ViewId::Links,
+            scheme: ColorScheme::Metric,
+            depth: ColorDepth::TrueColor,
+            ..ViewState::default()
+        };
+        // At width 92 (inner width 90 >= 86), long form with 12-char NIC names would exceed 90 cells,
+        // so it falls back cleanly to short form (`→`) without truncating the second switch's NICs.
+        let screen = render_screen(&model, &state, 92, 36);
+        let text: Vec<String> = screen.lines.iter().map(CellLine::plain_text).collect();
+        let Some(numa_line) = text.iter().find(|l| l.contains("NUMA 0")) else {
+            panic!("NUMA 0 topology line not found");
+        };
+        assert!(numa_line.contains("GPU0 GPU1 \u{2192} enp21s0f0np0,enp24s0f0np0"));
+        assert!(numa_line.contains("GPU2 GPU3 \u{2192} enp71s0f0np0,enp74s0f0np0"));
     }
 }

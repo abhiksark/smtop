@@ -158,17 +158,19 @@ pub(crate) fn extract_pci_bdfs(resolved: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Given `[root_port, ..., endpoint]`, returns the `PCIe` switch upstream
-/// bridge `BDF` when intermediate bridges exist between the root port and the
-/// endpoint.
+/// Given `[root_port, ..., endpoint]`, returns the top-level `PCIe` switch
+/// upstream bridge `BDF` (`bdfs[1]`) when intermediate bridges exist between
+/// the root port and the endpoint.
+///
+/// Multi-tier switches (such as Broadcom `PEX890xx` on `HGX` `H100`/`B200`)
+/// expose internal virtual bridges beneath one shared upstream port
+/// (`[root_port, switch_upstream, ..., sub_bridge, ..., endpoint]`). Returning
+/// `bdfs[1]` groups every `GPU` and `NIC` sharing that `PXB` switch fabric.
 pub(crate) fn pcie_switch_from_bdfs(bdfs: &[String]) -> Option<String> {
     if bdfs.len() < 3 {
         return None;
     }
-    if bdfs.len() == 3 {
-        return bdfs.get(1).cloned();
-    }
-    bdfs.get(bdfs.len() - 3).cloned()
+    bdfs.get(1).cloned()
 }
 
 pub(crate) fn resolve_sysfs_path(root: &Path, path: &Path) -> Option<PathBuf> {
@@ -277,6 +279,37 @@ mod tests {
             "/devices/pci_nocolon/pci:00/pci0000:/pci0000:100/pcizzzz:00/pci0000:zz/1:2/0000:00:01.0/0000:01:00.0/0000:02:00.0",
         ));
         assert_eq!(fallback_bdfs, three);
+
+        let hgx_gpu0: Vec<String> = [
+            "0000:0a:01.0",
+            "0000:0b:00.0",
+            "0000:0c:00.0",
+            "0000:0d:00.0",
+            "0000:0e:00.0",
+            "0000:0f:00.0",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let hgx_nic0: Vec<String> = [
+            "0000:0a:01.0",
+            "0000:0b:00.0",
+            "0000:0c:08.0",
+            "0000:13:00.0",
+            "0000:14:10.0",
+            "0000:15:00.0",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(
+            pcie_switch_from_bdfs(&hgx_gpu0),
+            Some("0000:0b:00.0".into())
+        );
+        assert_eq!(
+            pcie_switch_from_bdfs(&hgx_nic0),
+            pcie_switch_from_bdfs(&hgx_gpu0)
+        );
     }
 
     #[test]
@@ -409,15 +442,15 @@ mod tests {
         assert_eq!(sample.topology.gpus[1].numa_node, Some(1));
         assert_eq!(
             sample.topology.gpus[1].switch.as_deref(),
-            Some("0000:03:00.0")
+            Some("0000:01:00.0")
         );
         assert_eq!(
             sample.topology.gpus[2].switch.as_deref(),
-            Some("0000:03:00.0")
+            Some("0000:01:00.0")
         );
         assert_eq!(
             sample.topology.gpus[3].switch.as_deref(),
-            Some("0000:03:00.0")
+            Some("0000:01:00.0")
         );
         assert_eq!(sample.topology.gpus[4].numa_node, None);
     }

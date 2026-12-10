@@ -988,16 +988,16 @@ mod tests {
                         ppid: 1,
                         user: Some("root".to_owned()),
                         comm: "slurmstepd".to_owned(),
-                        cmdline: Some("slurmstepd: [3545.1]".to_owned()),
+                        cmdline: Some("slurmstepd: [1000.0]".to_owned()),
                         ..ProcInfo::default()
                     },
                     ProcInfo {
                         pid: 200,
                         ppid: 100,
-                        user: Some("saravanan".to_owned()),
+                        user: Some("alice".to_owned()),
                         comm: "python".to_owned(),
                         cmdline: Some(
-                            "python -m sglang.launch_server --model-path /models/glm53-sglang-model"
+                            "python -m sglang.launch_server --model-path /models/deepseek-r1"
                                 .to_owned(),
                         ),
                         ..ProcInfo::default()
@@ -1005,15 +1005,15 @@ mod tests {
                     ProcInfo {
                         pid: 201,
                         ppid: 200,
-                        user: Some("saravanan".to_owned()),
+                        user: Some("alice".to_owned()),
                         comm: "sglang::schedul".to_owned(),
-                        cmdline: Some("sglang::scheduler_PP0_TP0".to_owned()),
+                        cmdline: Some("sglang::scheduler_TP0".to_owned()),
                         ..ProcInfo::default()
                     },
                     ProcInfo {
                         pid: 202,
                         ppid: 200,
-                        user: Some("saravanan".to_owned()),
+                        user: Some("alice".to_owned()),
                         comm: "python".to_owned(),
                         cmdline: Some("python -m sglang.launch_server".to_owned()),
                         local_rank: Some(1),
@@ -1035,7 +1035,7 @@ mod tests {
         assert!(!dim0);
         assert_eq!(
             who0,
-            "pid 201 \u{b7} saravanan \u{b7} sglang glm53-sglang-model (sglang::scheduler_PP0_TP0) \u{b7} 74.0 GB"
+            "pid 201 \u{b7} alice \u{b7} sglang deepseek-r1 (sglang::scheduler_TP0) \u{b7} 74.0 GB"
         );
 
         let Some(g1) = model.gpu(1) else {
@@ -1044,7 +1044,7 @@ mod tests {
         let (who1, _) = describe_gpu_occupant(&model, g1);
         assert_eq!(
             who1,
-            "pid 202 \u{b7} saravanan \u{b7} sglang glm53-sglang-model (rank 1) \u{b7} 74.0 GB"
+            "pid 202 \u{b7} alice \u{b7} sglang deepseek-r1 (rank 1) \u{b7} 74.0 GB"
         );
     }
 }

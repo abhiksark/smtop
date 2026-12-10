@@ -541,15 +541,15 @@ mod tests {
     #[test]
     fn pid_column_keeps_gap_before_user_for_seven_digit_pids() {
         let entry = ProcEntry {
-            pid: "2192923".to_owned(),
-            user: "saravanan".to_owned(),
+            pid: "1234567".to_owned(),
+            user: "researcher".to_owned(),
             container: "-".to_owned(),
             gpu_label: "0".to_owned(),
             gpus: vec![0],
-            mem: ValueField::NumberUnit("74.7".to_owned(), "G"),
-            gpu_share: ValueField::NumberUnit("83".to_owned(), "%"),
-            cpu: "152".to_owned(),
-            rss: ValueField::NumberUnit("172".to_owned(), "G"),
+            mem: ValueField::NumberUnit("64.0".to_owned(), "G"),
+            gpu_share: ValueField::NumberUnit("80".to_owned(), "%"),
+            cpu: "150".to_owned(),
+            rss: ValueField::NumberUnit("128".to_owned(), "G"),
             command: "sglang::scheduler".to_owned(),
             dim_row: false,
         };
@@ -568,7 +568,7 @@ mod tests {
         ];
         let narrow =
             CellLine::new(render_entry_spans(&entry, false, &narrow_cols, &pal)).plain_text();
-        assert_eq!(narrow, "  2192\u{2026} sarav\u{2026} ");
+        assert_eq!(narrow, "  1234\u{2026} resea\u{2026} ");
 
         // Wide width (10): full 7-digit PID fits with a trailing space before USER.
         let wide_cols = [
@@ -582,6 +582,6 @@ mod tests {
             },
         ];
         let wide = CellLine::new(render_entry_spans(&entry, false, &wide_cols, &pal)).plain_text();
-        assert_eq!(wide, "  2192923 saravanan  ");
+        assert_eq!(wide, "  1234567 researcher ");
     }
 }

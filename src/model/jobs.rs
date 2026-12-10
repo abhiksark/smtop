@@ -810,7 +810,7 @@ mod tests {
             15,
             1,
             "slurmstepd",
-            Some("slurmstepd: [3545.1]"),
+            Some("slurmstepd: [1000.0]"),
             None,
             0.0,
             None,
@@ -1092,7 +1092,7 @@ mod tests {
                 1,
                 "python",
                 Some(
-                    "python -m sglang.launch_server --trust-remote-code --model-path /models/glm53-sglang-model --tp-size 8",
+                    "python -m sglang.launch_server --trust-remote-code --model-path /models/deepseek-r1 --tp-size 8",
                 ),
                 None,
                 1.0,
@@ -1103,7 +1103,7 @@ mod tests {
                 1,
                 "llama-server",
                 Some(
-                    "/opt/bin/llama-server -m /models/EKA-1-Q8_0.gguf --alias eka --jinja -ngl 99 --port 18081",
+                    "/opt/bin/llama-server -m /models/llama-3.1-8b-q8_0.gguf --alias chat --jinja -ngl 99 --port 8080",
                 ),
                 None,
                 1.0,
@@ -1152,8 +1152,8 @@ mod tests {
         assert_eq!(jobs[0].name, "torchrun run.py");
         assert_eq!(jobs[1].name, "vllm qwen3-32b");
         assert_eq!(jobs[2].name, "tritonserver");
-        assert_eq!(jobs[3].name, "sglang glm53-sglang-model");
-        assert_eq!(jobs[4].name, "llama-server EKA-1-Q8_0.gguf");
+        assert_eq!(jobs[3].name, "sglang deepseek-r1");
+        assert_eq!(jobs[4].name, "llama-server llama-3.1-8b-q8_0.gguf");
     }
 
     #[test]

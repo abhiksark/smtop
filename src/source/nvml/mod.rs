@@ -24,7 +24,9 @@ use nvml_wrapper::struct_wrappers::device::{
     FieldValueSample, MemoryInfo, ProcessInfo, ProcessUtilizationSample,
 };
 use nvml_wrapper::structs::device::FieldId;
-use nvml_wrapper::sys_exports::field_id::NVML_FI_DEV_NVLINK_SPEED_MBPS_COMMON;
+use nvml_wrapper::sys_exports::field_id::{
+    NVML_FI_DEV_NVLINK_GET_SPEED, NVML_FI_DEV_NVLINK_SPEED_MBPS_COMMON,
+};
 
 use crate::snapshot::{
     Capacity, GpuProcess, GpuSample, MigSample, ProcessList, Profiling, Reading,
@@ -35,6 +37,11 @@ const MAX_NVLINK_LINKS: u32 = 18;
 
 /// `NVML` field ID for common per-link `NVLink` speed in MB/s.
 const NVLINK_SPEED_FIELD: FieldId = FieldId(NVML_FI_DEV_NVLINK_SPEED_MBPS_COMMON);
+
+/// `NVML` fallback field ID for per-link `NVLink` speed in MB/s on newer drivers
+/// (such as H100/driver 580+) where `NVML_FI_DEV_NVLINK_SPEED_MBPS_COMMON` returns
+/// `NotSupported`.
+const NVLINK_GET_SPEED_FIELD: FieldId = FieldId(NVML_FI_DEV_NVLINK_GET_SPEED);
 
 type BoxedDevice<'a> = Result<Box<dyn DeviceOps + 'a>, NvmlError>;
 type FieldSamples = Result<Vec<Result<FieldValueSample, NvmlError>>, NvmlError>;
@@ -95,7 +102,7 @@ impl DeviceOps for nvml_wrapper::Device<'_> {
     }
 
     fn nvlink_speed_samples(&self) -> FieldSamples {
-        self.field_values_for(&[NVLINK_SPEED_FIELD])
+        self.field_values_for(&[NVLINK_SPEED_FIELD, NVLINK_GET_SPEED_FIELD])
     }
 
     fn running_compute_processes(&self) -> Result<Vec<ProcessInfo>, NvmlError> {
@@ -295,9 +302,10 @@ fn query_nvlink_capacity(dev: &dyn DeviceOps) -> (Option<u32>, Option<u32>) {
 
 fn query_nvlink_speed_mbps(dev: &dyn DeviceOps) -> Option<u32> {
     let samples = dev.nvlink_speed_samples().ok()?;
-    let sample = samples.into_iter().next()?.ok()?;
-    let value = sample.value.ok()?;
-    sample_value_to_u32(&value)
+    samples.into_iter().find_map(|sample| {
+        let value = sample.ok()?.value.ok()?;
+        sample_value_to_u32(&value)
+    })
 }
 
 fn sample_value_to_u32(value: &SampleValue) -> Option<u32> {
@@ -505,6 +513,7 @@ mod tests {
         SampleErr,
         ValueErr,
         Val(SampleValue),
+        FallbackVal(SampleValue),
     }
 
     struct FakeMig {
@@ -752,6 +761,20 @@ mod tests {
                     latency: 1,
                     value: Ok(v.clone()),
                 })]),
+                SpeedField::FallbackVal(v) => Ok(vec![
+                    Ok(FieldValueSample {
+                        field: NVLINK_SPEED_FIELD,
+                        timestamp: 0,
+                        latency: 0,
+                        value: Err(NvmlError::NotSupported),
+                    }),
+                    Ok(FieldValueSample {
+                        field: NVLINK_GET_SPEED_FIELD,
+                        timestamp: 100,
+                        latency: 1,
+                        value: Ok(v.clone()),
+                    }),
+                ]),
             }
         }
 
@@ -1177,6 +1200,11 @@ mod tests {
             ),
             make("G-I64", SpeedField::Val(SampleValue::I64(50_000)), Some(0)),
             make("G-F64", SpeedField::Val(SampleValue::F64(19_999.6)), None),
+            make(
+                "G-FALLBACK",
+                SpeedField::FallbackVal(SampleValue::U32(26_562)),
+                Some(5120),
+            ),
             make("G-ZERO", SpeedField::Val(SampleValue::U32(0)), Some(5120)),
             make("G-NEG", SpeedField::Val(SampleValue::I64(-5)), Some(5120)),
             make(
@@ -1211,6 +1239,7 @@ mod tests {
             "G-U64",
             "G-I64",
             "G-F64",
+            "G-FALLBACK",
             "G-ZERO",
             "G-NEG",
             "G-OVER",
@@ -1244,7 +1273,10 @@ mod tests {
         assert_eq!(gpus[3].caps.nvlink_link_speed_mbps, Some(20_000));
         assert_eq!(gpus[3].caps.mem_bus_width_bits, None);
 
-        for g in &gpus[4..] {
+        assert_eq!(gpus[4].caps.nvlink_link_speed_mbps, Some(26_562));
+        assert_eq!(gpus[4].caps.mem_bus_width_bits, Some(5120));
+
+        for g in &gpus[5..] {
             assert_eq!(g.caps.nvlink_link_speed_mbps, None, "{}", g.uuid);
         }
     }

@@ -35,6 +35,11 @@ const STOP_NAMES: &[&str] = &[
     "containerd-shim-runc-v2",
     "conmon",
     "dockerd",
+    "slurmstepd",
+    "srun",
+    "enroot",
+    "apptainer",
+    "singularity",
 ];
 
 const LAUNCHER_VALUE_FLAGS: &[&str] = &[
@@ -502,6 +507,10 @@ fn shorten_job_name(root_proc: Option<&ProcInfo>, root_pid: u32) -> String {
                         prog = "vllm";
                         idx += 2;
                         break;
+                    } else if module.starts_with("sglang") {
+                        prog = "sglang";
+                        idx += 2;
+                        break;
                     }
                     let short_mod = module.rsplit('.').next().unwrap_or(module);
                     return format!("{prog} -m {short_mod}");
@@ -533,7 +542,7 @@ fn shorten_job_name(root_proc: Option<&ProcInfo>, root_pid: u32) -> String {
 
     match prog {
         "torchrun" | "deepspeed" | "accelerate" => shorten_launcher(prog, rest),
-        "vllm" => shorten_vllm(rest),
+        "vllm" | "sglang" | "llama-server" => shorten_model_server(prog, rest),
         p if is_python_interpreter(p) => {
             if let Some(&script) = rest.iter().find(|tok| !tok.starts_with('-')) {
                 format!("{prog} {}", basename(script))
@@ -577,17 +586,20 @@ fn shorten_launcher(prog: &str, rest: &[&str]) -> String {
     prog.to_owned()
 }
 
-fn shorten_vllm(rest: &[&str]) -> String {
+fn shorten_model_server(prog: &str, rest: &[&str]) -> String {
     let mut parts = Vec::with_capacity(2);
     let mut i = 0usize;
     while i < rest.len() && parts.len() < 2 {
         let tok = rest[i];
-        if let Some(val) = tok.strip_prefix("--model=") {
+        if let Some(val) = tok
+            .strip_prefix("--model=")
+            .or_else(|| tok.strip_prefix("--model-path="))
+        {
             parts.push(basename(val));
             i += 1;
             continue;
         }
-        if tok == "--model" {
+        if tok == "--model" || tok == "--model-path" || (prog == "llama-server" && tok == "-m") {
             if let Some(&val) = rest.get(i + 1) {
                 parts.push(basename(val));
             }
@@ -602,9 +614,9 @@ fn shorten_vllm(rest: &[&str]) -> String {
         i += 1;
     }
     if parts.is_empty() {
-        "vllm".to_owned()
+        prog.to_owned()
     } else {
-        format!("vllm {}", parts.join(" "))
+        format!("{prog} {}", parts.join(" "))
     }
 }
 
@@ -764,6 +776,11 @@ mod tests {
             "containerd-shim-runc-v2",
             "conmon",
             "dockerd",
+            "slurmstepd",
+            "srun",
+            "enroot",
+            "apptainer",
+            "singularity",
         ] {
             let p = proc_entry(10, 1, name, None, None, 0.0, None);
             assert!(is_stop_process(&p), "comm {name} should stop walk");
@@ -786,6 +803,16 @@ mod tests {
         assert!(is_stop_process(&login));
         let tmux_cmd = proc_entry(14, 1, "custom", Some("tmux: server"), None, 0.0, None);
         assert!(is_stop_process(&tmux_cmd));
+        let slurm_cmd = proc_entry(
+            15,
+            1,
+            "slurmstepd",
+            Some("slurmstepd: [3545.1]"),
+            None,
+            0.0,
+            None,
+        );
+        assert!(is_stop_process(&slurm_cmd));
 
         // Ordinary ML launcher is NOT stopped.
         let torchrun = proc_entry(
@@ -1028,7 +1055,7 @@ mod tests {
 
     #[test]
     fn shortens_module_and_launcher_command_variants() {
-        let gpus = make_gpus(3);
+        let gpus = make_gpus(5);
         let host_procs = vec![
             proc_entry(
                 500,
@@ -1057,6 +1084,26 @@ mod tests {
                 1.0,
                 None,
             ),
+            proc_entry(
+                800,
+                1,
+                "python",
+                Some(
+                    "python -m sglang.launch_server --model-path /models/glm53-sglang-model --tp-size 8",
+                ),
+                None,
+                1.0,
+                None,
+            ),
+            proc_entry(
+                900,
+                1,
+                "llama-server",
+                Some("/opt/bin/llama-server -m /models/EKA-1-Q8_0.gguf --port 18081"),
+                None,
+                1.0,
+                None,
+            ),
         ];
         let gpu_procs = vec![
             GpuProcess {
@@ -1080,12 +1127,28 @@ mod tests {
                 used_bytes: None,
                 share: None,
             },
+            GpuProcess {
+                pid: 800,
+                gpu_uuid: "GPU-3".to_owned(),
+                gpu_instance: None,
+                used_bytes: None,
+                share: None,
+            },
+            GpuProcess {
+                pid: 900,
+                gpu_uuid: "GPU-4".to_owned(),
+                gpu_instance: None,
+                used_bytes: None,
+                share: None,
+            },
         ];
         let jobs = group_jobs(&gpus, &ProcessList::Listed(gpu_procs), &host_procs);
-        assert_eq!(jobs.len(), 3);
+        assert_eq!(jobs.len(), 5);
         assert_eq!(jobs[0].name, "torchrun run.py");
         assert_eq!(jobs[1].name, "vllm qwen3-32b");
         assert_eq!(jobs[2].name, "tritonserver");
+        assert_eq!(jobs[3].name, "sglang glm53-sglang-model");
+        assert_eq!(jobs[4].name, "llama-server EKA-1-Q8_0.gguf");
     }
 
     #[test]

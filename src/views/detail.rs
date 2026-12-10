@@ -735,6 +735,35 @@ fn build_summary_lines(
     [line1, line2, line3]
 }
 
+fn format_rank_job_label(
+    job: &crate::model::Job,
+    rank_idx: usize,
+    rank: &crate::model::JobRank,
+) -> String {
+    if job.ranks.len() <= 1 {
+        return job.name.clone();
+    }
+    if let Some(title) = rank
+        .proc_info
+        .as_ref()
+        .and_then(|p| p.cmdline.as_deref())
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && !s.contains(char::is_whitespace)
+                && !s.contains('/')
+                && *s != job.name
+                && !s.starts_with("python")
+        })
+    {
+        return format!("{} ({title})", job.name);
+    }
+    let rk = rank
+        .local_rank
+        .unwrap_or_else(|| u32::try_from(rank_idx).unwrap_or(0));
+    format!("{} (rank {rk})", job.name)
+}
+
 #[expect(clippy::cast_precision_loss)]
 fn describe_gpu_occupant(model: &Model, gpu: &GpuState) -> (String, bool) {
     let Some(snap) = model.latest_snapshot() else {
@@ -767,7 +796,12 @@ fn describe_gpu_occupant(model: &Model, gpu: &GpuState) -> (String, bool) {
     }
 
     let job = matching_jobs[0];
-    if let Some(rank) = job.ranks.iter().find(|r| r.gpus.contains(&gpu.index)) {
+    if let Some((rank_idx, rank)) = job
+        .ranks
+        .iter()
+        .enumerate()
+        .find(|(_, r)| r.gpus.contains(&gpu.index))
+    {
         let user = rank
             .proc_info
             .as_ref()
@@ -782,10 +816,11 @@ fn describe_gpu_occupant(model: &Model, gpu: &GpuState) -> (String, bool) {
                 acc.saturating_add(u.used_bytes.unwrap_or(0))
             });
         let mem_gib = (gpu_mem as f64) / GIB_F64;
+        let label = format_rank_job_label(job, rank_idx, rank);
         return (
             format!(
-                "pid {} \u{b7} {user} \u{b7} {} \u{b7} {mem_gib:.1} GB",
-                rank.pid, job.name
+                "pid {} \u{b7} {user} \u{b7} {label} \u{b7} {mem_gib:.1} GB",
+                rank.pid
             ),
             false,
         );
@@ -904,4 +939,112 @@ pub(crate) fn render_detail(
     }
 
     out
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use crate::snapshot::{GpuProcess, GpuSample, HostSample, ProcInfo, ProcessList, Snapshot};
+
+    #[test]
+    fn occupant_footer_includes_worker_title_or_rank_under_slurmstepd() {
+        let gpus = vec![
+            GpuSample {
+                index: 0,
+                uuid: "GPU-0".to_owned(),
+                nvml_visible: true,
+                ..GpuSample::default()
+            },
+            GpuSample {
+                index: 1,
+                uuid: "GPU-1".to_owned(),
+                nvml_visible: true,
+                ..GpuSample::default()
+            },
+        ];
+        let snap = Snapshot {
+            gpus,
+            processes: ProcessList::Listed(vec![
+                GpuProcess {
+                    pid: 201,
+                    gpu_uuid: "GPU-0".to_owned(),
+                    gpu_instance: None,
+                    used_bytes: Some(74 << 30),
+                    share: Some(0.8),
+                },
+                GpuProcess {
+                    pid: 202,
+                    gpu_uuid: "GPU-1".to_owned(),
+                    gpu_instance: None,
+                    used_bytes: Some(74 << 30),
+                    share: Some(0.8),
+                },
+            ]),
+            host: HostSample {
+                procs: vec![
+                    ProcInfo {
+                        pid: 100,
+                        ppid: 1,
+                        user: Some("root".to_owned()),
+                        comm: "slurmstepd".to_owned(),
+                        cmdline: Some("slurmstepd: [3545.1]".to_owned()),
+                        ..ProcInfo::default()
+                    },
+                    ProcInfo {
+                        pid: 200,
+                        ppid: 100,
+                        user: Some("saravanan".to_owned()),
+                        comm: "python".to_owned(),
+                        cmdline: Some(
+                            "python -m sglang.launch_server --model-path /models/glm53-sglang-model"
+                                .to_owned(),
+                        ),
+                        ..ProcInfo::default()
+                    },
+                    ProcInfo {
+                        pid: 201,
+                        ppid: 200,
+                        user: Some("saravanan".to_owned()),
+                        comm: "sglang::schedul".to_owned(),
+                        cmdline: Some("sglang::scheduler_PP0_TP0".to_owned()),
+                        ..ProcInfo::default()
+                    },
+                    ProcInfo {
+                        pid: 202,
+                        ppid: 200,
+                        user: Some("saravanan".to_owned()),
+                        comm: "python".to_owned(),
+                        cmdline: Some("python -m sglang.launch_server".to_owned()),
+                        local_rank: Some(1),
+                        ..ProcInfo::default()
+                    },
+                ],
+                ..HostSample::default()
+            },
+            ..Snapshot::default()
+        };
+
+        let mut model = Model::new();
+        model.ingest(snap);
+
+        let Some(g0) = model.gpu(0) else {
+            panic!("GPU 0 missing");
+        };
+        let (who0, dim0) = describe_gpu_occupant(&model, g0);
+        assert!(!dim0);
+        assert_eq!(
+            who0,
+            "pid 201 \u{b7} saravanan \u{b7} sglang glm53-sglang-model (sglang::scheduler_PP0_TP0) \u{b7} 74.0 GB"
+        );
+
+        let Some(g1) = model.gpu(1) else {
+            panic!("GPU 1 missing");
+        };
+        let (who1, _) = describe_gpu_occupant(&model, g1);
+        assert_eq!(
+            who1,
+            "pid 202 \u{b7} saravanan \u{b7} sglang glm53-sglang-model (rank 1) \u{b7} 74.0 GB"
+        );
+    }
 }

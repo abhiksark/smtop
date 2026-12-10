@@ -596,18 +596,21 @@ fn shorten_model_server(prog: &str, rest: &[&str]) -> String {
             .or_else(|| tok.strip_prefix("--model-path="))
         {
             parts.push(basename(val));
-            i += 1;
-            continue;
+            break;
         }
         if tok == "--model" || tok == "--model-path" || (prog == "llama-server" && tok == "-m") {
             if let Some(&val) = rest.get(i + 1) {
                 parts.push(basename(val));
             }
-            i += 2;
-            continue;
+            break;
         }
         if tok.starts_with('-') {
-            i += if tok.contains('=') { 1 } else { 2 };
+            let next_is_flag = rest.get(i + 1).is_some_and(|next| next.starts_with('-'));
+            i += if tok.contains('=') || next_is_flag {
+                1
+            } else {
+                2
+            };
             continue;
         }
         parts.push(basename(tok));
@@ -1089,7 +1092,7 @@ mod tests {
                 1,
                 "python",
                 Some(
-                    "python -m sglang.launch_server --model-path /models/glm53-sglang-model --tp-size 8",
+                    "python -m sglang.launch_server --trust-remote-code --model-path /models/glm53-sglang-model --tp-size 8",
                 ),
                 None,
                 1.0,
@@ -1099,7 +1102,9 @@ mod tests {
                 900,
                 1,
                 "llama-server",
-                Some("/opt/bin/llama-server -m /models/EKA-1-Q8_0.gguf --port 18081"),
+                Some(
+                    "/opt/bin/llama-server -m /models/EKA-1-Q8_0.gguf --alias eka --jinja -ngl 99 --port 18081",
+                ),
                 None,
                 1.0,
                 None,

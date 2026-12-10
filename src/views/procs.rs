@@ -324,7 +324,8 @@ fn render_entry_spans(
                 } else {
                     format!("  {}", entry.pid)
                 };
-                row_spans.push(exact_span(&txt, w, base_num_style));
+                let clipped = ellipsis(&txt, w.saturating_sub(1));
+                row_spans.push(CellSpan::new(pad_right(&clipped, w), base_num_style));
             }
             ProcCol::User => {
                 let st = if entry.user == "?" {
@@ -529,4 +530,58 @@ pub(crate) fn render_processes(
         rows.len(),
     ));
     ctx.panel_box(&title, &lines, width, body_height, opts)
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use crate::ui::ColorDepth;
+
+    #[test]
+    fn pid_column_keeps_gap_before_user_for_seven_digit_pids() {
+        let entry = ProcEntry {
+            pid: "2192923".to_owned(),
+            user: "saravanan".to_owned(),
+            container: "-".to_owned(),
+            gpu_label: "0".to_owned(),
+            gpus: vec![0],
+            mem: ValueField::NumberUnit("74.7".to_owned(), "G"),
+            gpu_share: ValueField::NumberUnit("83".to_owned(), "%"),
+            cpu: "152".to_owned(),
+            rss: ValueField::NumberUnit("172".to_owned(), "G"),
+            command: "sglang::scheduler".to_owned(),
+            dim_row: false,
+        };
+        let pal = Palette::new(ColorDepth::TrueColor);
+
+        // Narrow width (8): truncated PID still leaves a trailing space before USER.
+        let narrow_cols = [
+            FittedColumn {
+                id: ProcCol::Pid,
+                width: 8,
+            },
+            FittedColumn {
+                id: ProcCol::User,
+                width: 7,
+            },
+        ];
+        let narrow =
+            CellLine::new(render_entry_spans(&entry, false, &narrow_cols, &pal)).plain_text();
+        assert_eq!(narrow, "  2192\u{2026} sarav\u{2026} ");
+
+        // Wide width (10): full 7-digit PID fits with a trailing space before USER.
+        let wide_cols = [
+            FittedColumn {
+                id: ProcCol::Pid,
+                width: 10,
+            },
+            FittedColumn {
+                id: ProcCol::User,
+                width: 11,
+            },
+        ];
+        let wide = CellLine::new(render_entry_spans(&entry, false, &wide_cols, &pal)).plain_text();
+        assert_eq!(wide, "  2192923 saravanan  ");
+    }
 }

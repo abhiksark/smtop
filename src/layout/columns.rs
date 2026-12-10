@@ -459,7 +459,7 @@ const PROC_COLS: &[ColumnDef<ProcCol>] = &[
         id: ProcCol::Pid,
         order: 0,
         priority: 0,
-        steps: &[8],
+        steps: &[8, 10],
         flex: false,
         optional: false,
     },
@@ -467,7 +467,7 @@ const PROC_COLS: &[ColumnDef<ProcCol>] = &[
         id: ProcCol::User,
         order: 1,
         priority: 3,
-        steps: &[7],
+        steps: &[7, 11],
         flex: false,
         optional: false,
     },
@@ -1057,13 +1057,13 @@ mod tests {
     fn processes_columns_flex_command_absorbs_remainder() {
         let cols40 = fit_columns(processes_columns(), 40);
         // Priority 0: Pid (8) + Command (16) = 24; Priority 1: Gpu (6) = 30; Priority 2: Mem (8) = 38;
-        // Command is flex, absorbs remaining 2 -> width 18.
+        // Step growth widens Pid from 8 -> 10 (total 40), leaving Command at 16.
         assert_eq!(
             cols40,
             vec![
                 FittedColumn {
                     id: ProcCol::Pid,
-                    width: 8
+                    width: 10
                 },
                 FittedColumn {
                     id: ProcCol::Gpu,
@@ -1075,21 +1075,46 @@ mod tests {
                 },
                 FittedColumn {
                     id: ProcCol::Command,
-                    width: 18
+                    width: 16
                 },
             ]
         );
         assert_eq!(cols40.iter().map(|c| c.width).sum::<usize>(), 40);
 
+        let cols42 = fit_columns(processes_columns(), 42);
+        // Command is flex, absorbing the 2 leftover cells -> width 18.
+        assert_eq!(
+            cols42.last(),
+            Some(&FittedColumn {
+                id: ProcCol::Command,
+                width: 18
+            })
+        );
+
         let cols120 = fit_columns(processes_columns(), 120);
         assert_eq!(cols120.len(), 9);
         assert_eq!(cols120.iter().map(|c| c.width).sum::<usize>(), 120);
-        // Sum of base steps = 8 + 7 + 12 + 6 + 8 + 6 + 6 + 7 + 16 = 76; Command gets 16 + 44 = 60.
+        // Base steps = 8 + 7 + 12 + 6 + 8 + 6 + 6 + 7 + 16 = 76; Pid grows +2 (10), User +4 (11);
+        // Command gets 16 + 38 = 54.
+        assert_eq!(
+            cols120[0],
+            FittedColumn {
+                id: ProcCol::Pid,
+                width: 10
+            }
+        );
+        assert_eq!(
+            cols120[1],
+            FittedColumn {
+                id: ProcCol::User,
+                width: 11
+            }
+        );
         assert_eq!(
             cols120.last(),
             Some(&FittedColumn {
                 id: ProcCol::Command,
-                width: 60
+                width: 54
             })
         );
     }

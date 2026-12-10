@@ -712,10 +712,17 @@ fn build_topology_numa_lines(ctx: &RenderCtx<'_>, iw: usize) -> Vec<CellLine> {
                     switch_ids.len() - 1
                 });
                 if long_form {
-                    spans.push(CellSpan::new(
-                        format!("\u{2500} PCIe sw {sw_num} \u{2500} "),
-                        dim_style,
-                    ));
+                    if nics.is_empty() {
+                        spans.push(CellSpan::new(
+                            format!("\u{2500} PCIe sw {sw_num}   "),
+                            dim_style,
+                        ));
+                    } else {
+                        spans.push(CellSpan::new(
+                            format!("\u{2500} PCIe sw {sw_num} \u{2500} "),
+                            dim_style,
+                        ));
+                    }
                 } else if !nics.is_empty() {
                     spans.push(CellSpan::new("\u{2192} ", dim_style));
                 }
@@ -993,4 +1000,87 @@ pub(crate) fn render_links(
     }
 
     out
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use crate::model::Model;
+    use crate::snapshot::{GpuSample, HostSample, NicSample, Snapshot, Topology};
+    use crate::ui::{ColorDepth, ColorScheme};
+    use crate::views::{ViewState, render_screen};
+
+    #[test]
+    fn topology_lines_omit_trailing_dash_when_switch_has_no_matching_nics() {
+        let snap = Snapshot {
+            gpus: vec![
+                GpuSample {
+                    index: 0,
+                    pci_bus_id: "0000:0f:00.0".to_owned(),
+                    ..GpuSample::default()
+                },
+                GpuSample {
+                    index: 1,
+                    pci_bus_id: "0000:10:00.0".to_owned(),
+                    ..GpuSample::default()
+                },
+                GpuSample {
+                    index: 2,
+                    pci_bus_id: "0000:41:00.0".to_owned(),
+                    ..GpuSample::default()
+                },
+            ],
+            host: HostSample {
+                nics: vec![NicSample {
+                    name: "mlx5_0".to_owned(),
+                    ..NicSample::default()
+                }],
+                topology: Topology {
+                    gpus: vec![
+                        TopoEntry {
+                            id: "0000:0f:00.0".to_owned(),
+                            numa_node: Some(0),
+                            switch: Some("sw-a".to_owned()),
+                        },
+                        TopoEntry {
+                            id: "0000:10:00.0".to_owned(),
+                            numa_node: Some(0),
+                            switch: Some("sw-a".to_owned()),
+                        },
+                        TopoEntry {
+                            id: "0000:41:00.0".to_owned(),
+                            numa_node: Some(0),
+                            switch: Some("sw-b".to_owned()),
+                        },
+                    ],
+                    nics: vec![TopoEntry {
+                        id: "mlx5_0".to_owned(),
+                        numa_node: Some(0),
+                        switch: Some("sw-a".to_owned()),
+                    }],
+                },
+                ..HostSample::default()
+            },
+            ..Snapshot::default()
+        };
+
+        let mut model = Model::new();
+        model.ingest(snap);
+        let state = ViewState {
+            view: crate::views::ViewId::Links,
+            scheme: ColorScheme::Metric,
+            depth: ColorDepth::TrueColor,
+            ..ViewState::default()
+        };
+        let screen = render_screen(&model, &state, 120, 36);
+        let text: Vec<String> = screen.lines.iter().map(CellLine::plain_text).collect();
+        let Some(numa_line) = text.iter().find(|l| l.contains("NUMA 0")) else {
+            panic!("NUMA 0 topology line not found");
+        };
+
+        assert!(numa_line.contains("GPU0 GPU1 \u{2500} PCIe sw 0 \u{2500} mlx5_0"));
+        assert!(numa_line.contains("GPU2 \u{2500} PCIe sw 1"));
+        assert!(!numa_line.contains("PCIe sw 1 \u{2500}"));
+    }
 }

@@ -33,8 +33,8 @@ It presents 10 minutes of rolling history per GPU, per MIG slice, and per groupe
 
 For multi-rank workloads, smtop also flags stragglers and collective barrier stalls:
 
-- within-job straggler attribution (`◆`) compares ranks across jobs spanning 3 or more GPUs against their peer median, flagging diverging GPUs and reporting the likely cause (power-cap or thermal clock throttling with GPU vs. peer MHz, clock deficit, rising NVLink errors, host/CPU rank stall, a rank staying busy while peers wait, or load skew) in **Overview**, **Why** (`?`), and sustained alerts
-- collective barrier `spin-wait` detection catches GPUs where SMs remain active (`>= 5%`, often shown as 100% utilization by `nvidia-smi`) while tensor, FP-pipe, HBM, NVLink, and PCIe traffic all stay below 1% during a barrier wait
+- within-job straggler attribution (`◆`) compares ranks across multi-GPU and multi-slice MIG jobs against their peers, flagging diverging or periodically stalling GPUs and reporting the likely cause (power-cap or thermal clock throttling with GPU vs. peer MHz, clock deficit, rising NVLink errors, PCIe link degradation, host/CPU rank stall, a rank staying busy while peers wait, or load skew) in **Overview**, **Why** (`?`), and sustained alerts
+- collective barrier `spin-wait` detection catches GPUs where SMs spin in barrier polling (from 1-block `100%`-utilization polls up to multi-channel NCCL waits) while tensor, FP/INT compute pipes, HBM, NVLink, and PCIe traffic stay near zero
 
 ## Usage
 

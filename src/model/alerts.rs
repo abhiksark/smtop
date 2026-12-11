@@ -411,6 +411,11 @@ pub fn append_workload_alerts(
             .local_rank
             .map_or_else(String::new, |r| format!(" (rank {r})"));
         let clause = item.straggler.summary_clause();
+        let verb = if item.straggler.gpu_sm_pct > item.straggler.peer_sm_pct {
+            "pacing peers"
+        } else {
+            "lagging peers"
+        };
         out.push(Alert {
             key: AlertKey::JobStraggler {
                 root_pid: item.root_pid,
@@ -425,7 +430,7 @@ pub fn append_workload_alerts(
             ),
             short_text: format!("GPU{gpu} straggler"),
             long_text: format!(
-                "GPU {gpu}{rank_tag}: lagging peers in {} for 30+ seconds ({clause}).",
+                "GPU {gpu}{rank_tag}: {verb} in {} for 30+ seconds ({clause}).",
                 item.job_name
             ),
             active: true,

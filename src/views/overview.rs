@@ -654,10 +654,15 @@ fn format_job_diagnostic_line(job: &Job) -> Option<String> {
             first.summary_clause()
         ));
     }
-    if !job.gpus.is_empty() && job.spin_wait_gpus.len() == job.gpus.len() {
+    if !job.spin_wait_gpus.is_empty() {
+        let suffix = if job.spin_wait_gpus.len() == job.gpus.len() {
+            "waiting on barrier"
+        } else {
+            "waiting while peers run"
+        };
         return Some(format!(
-            " \u{25b2} spin-wait on GPU {} \u{b7} waiting on barrier",
-            format_gpu_list(&job.gpus)
+            " \u{25b2} spin-wait on GPU {} \u{b7} {suffix}",
+            format_gpu_list(&job.spin_wait_gpus)
         ));
     }
     None
@@ -785,6 +790,14 @@ fn append_multi_job_lines(
     }
     if !mig_jobs.is_empty() && job_lines.len() < 4 {
         job_lines.push(format_mig_jobs_summary(mig_jobs, jiw, dim_style));
+        for mj in mig_jobs {
+            if job_lines.len() >= 4 {
+                break;
+            }
+            if let Some(diag) = format_job_diagnostic_line(mj) {
+                job_lines.push(CellLine::new(vec![exact_span(&diag, jiw, warn_style)]));
+            }
+        }
     }
 }
 
@@ -1116,11 +1129,23 @@ mod tests {
         assert!(txt.contains("GPU2") && txt.contains("straggler"), "{txt}");
         assert!(txt.contains("power cap"), "{txt}");
 
-        // Also check spin-wait diagnostic helper directly.
+        // Also check full and partial spin-wait diagnostic lines directly.
         let mut spin_job = model.jobs()[0].clone();
         spin_job.stragglers.clear();
         spin_job.spin_wait_gpus = spin_job.gpus.clone();
         let spin_diag = format_job_diagnostic_line(&spin_job).unwrap();
         assert!(spin_diag.contains("spin-wait on GPU 0-3"), "{spin_diag}");
+        assert!(spin_diag.contains("waiting on barrier"), "{spin_diag}");
+
+        spin_job.spin_wait_gpus = vec![0, 1];
+        let partial_diag = format_job_diagnostic_line(&spin_job).unwrap();
+        assert!(
+            partial_diag.contains("spin-wait on GPU 0-1"),
+            "{partial_diag}"
+        );
+        assert!(
+            partial_diag.contains("waiting while peers run"),
+            "{partial_diag}"
+        );
     }
 }

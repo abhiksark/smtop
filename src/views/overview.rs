@@ -5,6 +5,8 @@
 //! Primary overview screen: `GPU` & `MIG` table, split/inline `GPU` detail,
 //! job-average history graphs, `SM` active heat strip, and host/jobs panels.
 
+use std::collections::BTreeMap;
+
 use ratatui::style::{Modifier, Style};
 
 use crate::layout::{
@@ -14,7 +16,7 @@ use crate::layout::{
 use crate::model::jobs::format_gpu_list;
 use crate::model::patterns::bucket_2s_opt_f32;
 use crate::model::{GpuState, Job, MigState, TimelineMetric};
-use crate::snapshot::{ProcessList, reasons};
+use crate::snapshot::{NicSample, ProcessList, reasons};
 use crate::ui::{
     CellLine, CellSpan, GraphSeries, HitTarget, MetricHue, PanelOpts, ScrollThumb, TitleSegment,
     Tone, cell_width, ellipsis, exact_span, graph_stack, heat_strip_spans, pad_right, sparkline,
@@ -575,16 +577,9 @@ fn build_host_panel_lines(ctx: &RenderCtx<'_>, hiw: usize) -> Vec<CellLine> {
         .map(|n| (n.tx_bytes_per_s + n.rx_bytes_per_s).max(0.0))
         .sum::<f64>()
         / 1.0e9;
-    let nic_meta = if !hs.nics.is_empty()
-        && let Some(rate) = hs.nics[0].rate_bytes_per_s.filter(|&r| r > 0.0)
-    {
-        let gbps = ((rate * 8.0) / 1.0e9).round() as u64;
-        format!(" \u{b7} {} \u{d7} {gbps}G", hs.nics.len())
-    } else {
-        String::new()
-    };
     let nic_num = format!("{nic_total:.1}");
     let nic_meta_room = hiw.saturating_sub(15 + nic_num.len());
+    let nic_meta = format_nic_meta(&hs.nics, nic_meta_room);
 
     vec![
         CellLine::new(vec![
@@ -905,4 +900,80 @@ pub(crate) fn render_overview(
         return ctx.hjoin(&[(split.left_width, left), (split.right_width, right)]);
     }
     render_overview_main(ctx, width, body_height)
+}
+
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn format_nic_meta(nics: &[NicSample], max_cells: usize) -> String {
+    if nics.is_empty() || max_cells == 0 {
+        return String::new();
+    }
+
+    let mut by_gbps: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut rated_total = 0usize;
+    for nic in nics {
+        if let Some(rate) = nic.rate_bytes_per_s.filter(|&r| r.is_finite() && r > 0.0) {
+            let gbps = ((rate * 8.0) / 1.0e9).round() as u64;
+            if gbps > 0 {
+                *by_gbps.entry(gbps).or_insert(0) += 1;
+                rated_total += 1;
+            }
+        }
+    }
+
+    if by_gbps.is_empty() {
+        return String::new();
+    }
+    if rated_total == nics.len() {
+        if by_gbps.len() == 1
+            && let Some((&gbps, &count)) = by_gbps.iter().next()
+        {
+            return format!(" \u{b7} {count} \u{d7} {gbps}G");
+        }
+        let parts: Vec<String> = by_gbps
+            .iter()
+            .rev()
+            .map(|(&gbps, &count)| format!("{count}\u{d7}{gbps}G"))
+            .collect();
+        let full = format!(" \u{b7} {}", parts.join(" + "));
+        if cell_width(&full) <= max_cells {
+            return full;
+        }
+    }
+
+    format!(" \u{b7} {} NICs", nics.len())
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    fn nic(gbps: Option<f64>) -> NicSample {
+        NicSample {
+            rate_bytes_per_s: gbps.map(|g| (g * 1.0e9) / 8.0),
+            ..NicSample::default()
+        }
+    }
+
+    #[test]
+    fn format_nic_meta_groups_uniform_and_mixed_nic_speeds() {
+        assert_eq!(format_nic_meta(&[], 20), "");
+        assert_eq!(format_nic_meta(&[nic(Some(400.0))], 0), "");
+        assert_eq!(format_nic_meta(&[nic(None)], 20), "");
+        assert_eq!(format_nic_meta(&[nic(Some(0.05))], 20), "");
+
+        let uniform: Vec<NicSample> = (0..8).map(|_| nic(Some(400.0))).collect();
+        assert_eq!(format_nic_meta(&uniform, 20), " \u{b7} 8 \u{d7} 400G");
+
+        let mut mixed = uniform;
+        mixed.push(nic(Some(200.0)));
+        assert_eq!(
+            format_nic_meta(&mixed, 20),
+            " \u{b7} 8\u{d7}400G + 1\u{d7}200G"
+        );
+        assert_eq!(format_nic_meta(&mixed, 12), " \u{b7} 9 NICs");
+
+        let partial = vec![nic(Some(400.0)), nic(None)];
+        assert_eq!(format_nic_meta(&partial, 20), " \u{b7} 2 NICs");
+    }
 }

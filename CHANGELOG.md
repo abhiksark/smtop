@@ -10,6 +10,12 @@ The format is based on [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-11
+
+### Changed
+
+- First non-prerelease `0.1.0` release on GitHub Releases and crates.io (`cargo install --locked smtop` and `cargo binstall smtop`), following multi-node DCGM 4, NVML, PCIe/NVLink, Slurm/container job-grouping, and OpenSSF Scorecard hardening across `0.1.0-alpha.1` through `0.1.0-alpha.4`.
+
 ## [0.1.0-alpha.4] - 2026-12-11
 
 ### Added
@@ -62,7 +68,8 @@ The format is based on [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.
 - The repository foundation: build tooling, continuous integration, license, contribution and security documents.
 - `smtop doctor`, which prints a node report to attach to bug reports.
 
-[Unreleased]: https://github.com/abhiksark/smtop/compare/v0.1.0-alpha.4...HEAD
+[Unreleased]: https://github.com/abhiksark/smtop/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/abhiksark/smtop/compare/v0.1.0-alpha.4...v0.1.0
 [0.1.0-alpha.4]: https://github.com/abhiksark/smtop/compare/v0.1.0-alpha.3...v0.1.0-alpha.4
 [0.1.0-alpha.3]: https://github.com/abhiksark/smtop/compare/v0.1.0-alpha.2...v0.1.0-alpha.3
 [0.1.0-alpha.2]: https://github.com/abhiksark/smtop/compare/v0.1.0-alpha.1...v0.1.0-alpha.2

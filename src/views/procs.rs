@@ -17,8 +17,8 @@ use crate::model::jobs::format_gpu_list;
 use crate::model::{Job, JobRank};
 use crate::snapshot::{ProcInfo, ProcessList};
 use crate::ui::{
-    CellLine, CellSpan, HitTarget, Palette, PanelOpts, ScrollThumb, TitleSegment, ellipsis,
-    exact_span, pad_right, word_wrap,
+    CellLine, CellSpan, HitTarget, Palette, PanelOpts, ScrollThumb, TitleSegment, cell_width,
+    ellipsis, exact_span, pad_right, word_wrap,
 };
 use crate::views::RenderCtx;
 use crate::views::format::{format_bytes_parts, number_unit_padded, round_pct_f32};
@@ -40,6 +40,7 @@ struct ProcEntry {
     cpu: String,
     rss: ValueField,
     command: String,
+    rank_suffix: String,
     dim_row: bool,
 }
 
@@ -119,6 +120,7 @@ fn push_job_rows(job: &Job, out: &mut Vec<ProcRow>) {
             cpu,
             rss,
             command,
+            rank_suffix: String::new(),
             dim_row: false,
         })));
     }
@@ -145,6 +147,7 @@ fn push_job_rows(job: &Job, out: &mut Vec<ProcRow>) {
             cpu: fmt_cpu_pct(job.workers.cpu_cores),
             rss: ValueField::NumberUnit(rss_n, rss_u),
             command: cmd,
+            rank_suffix: String::new(),
             dim_row: true,
         })));
     }
@@ -169,7 +172,7 @@ fn push_rank_row(job: &Job, rank: &JobRank, idx: usize, multi_rank: bool, out: &
     } else {
         String::new()
     };
-    let command = format!("{prefix}{base_cmd}{rank_suffix}");
+    let command = format!("{prefix}{base_cmd}");
 
     let user = rank
         .proc_info
@@ -235,6 +238,7 @@ fn push_rank_row(job: &Job, rank: &JobRank, idx: usize, multi_rank: bool, out: &
         cpu,
         rss,
         command,
+        rank_suffix,
         dim_row: false,
     })));
 }
@@ -381,11 +385,28 @@ fn render_entry_spans(
                 } else {
                     bright_style
                 };
-                row_spans.push(exact_span(&entry.command, w, cmd_st));
+                let formatted = format_command_cell(&entry.command, &entry.rank_suffix, w);
+                row_spans.push(CellSpan::new(formatted, cmd_st));
             }
         }
     }
     row_spans
+}
+
+fn format_command_cell(command: &str, rank_suffix: &str, width: usize) -> String {
+    if rank_suffix.is_empty() {
+        return pad_right(&ellipsis(command, width), width);
+    }
+    let full = format!("{command}{rank_suffix}");
+    if cell_width(&full) <= width {
+        return pad_right(&full, width);
+    }
+    let suffix_w = cell_width(rank_suffix);
+    if width >= suffix_w + 4 {
+        let clipped = ellipsis(command, width - suffix_w);
+        return pad_right(&format!("{clipped}{rank_suffix}"), width);
+    }
+    pad_right(&ellipsis(&full, width), width)
 }
 
 fn render_proc_row(
@@ -551,6 +572,7 @@ mod tests {
             cpu: "150".to_owned(),
             rss: ValueField::NumberUnit("128".to_owned(), "G"),
             command: "sglang::scheduler".to_owned(),
+            rank_suffix: String::new(),
             dim_row: false,
         };
         let pal = Palette::new(ColorDepth::TrueColor);
@@ -583,5 +605,87 @@ mod tests {
         ];
         let wide = CellLine::new(render_entry_spans(&entry, false, &wide_cols, &pal)).plain_text();
         assert_eq!(wide, "  1234567 researcher ");
+    }
+
+    #[test]
+    fn multi_rank_long_commands_preserve_trailing_rank_badge() {
+        use crate::model::jobs::{JobRank, RankGpuUsage, WorkerSummary};
+
+        let make_rank = |pid: u32, rk: u32| JobRank {
+            pid,
+            proc_info: Some(ProcInfo {
+                pid,
+                ppid: 4000,
+                user: Some("researcher".to_owned()),
+                comm: "python3".to_owned(),
+                cmdline: Some(
+                    "/opt/conda/envs/train/bin/python3 /workspace/pretrain_transformer.py --tp 8"
+                        .to_owned(),
+                ),
+                container: None,
+                cpu_cores: 4.0,
+                rss_bytes: Some(16 << 30),
+                ..ProcInfo::default()
+            }),
+            local_rank: Some(rk),
+            gpus: vec![rk],
+            usages: vec![RankGpuUsage {
+                gpu_index: rk,
+                gpu_instance: None,
+                used_bytes: Some(60 << 30),
+                share: Some(0.95),
+            }],
+            gpu_mem_bytes: 60 << 30,
+            mean_share: Some(0.95),
+        };
+
+        let job = Job {
+            root_pid: 4000,
+            root_proc: None,
+            root_holds_gpu: false,
+            user: Some("researcher".to_owned()),
+            container: None,
+            name: "torchrun".to_owned(),
+            label: "torchrun".to_owned(),
+            gpus: vec![0, 1],
+            gpu_mem_bytes: 120 << 30,
+            ranks: vec![make_rank(4001, 0), make_rank(4002, 1)],
+            workers: WorkerSummary::default(),
+            outlier_gpus: Vec::new(),
+        };
+
+        let mut rows = Vec::new();
+        push_job_rows(&job, &mut rows);
+        assert_eq!(rows.len(), 3);
+
+        let pal = Palette::new(ColorDepth::TrueColor);
+        let cmd_col = [FittedColumn {
+            id: ProcCol::Command,
+            width: 34,
+        }];
+        let ProcRow::Entry(rank0) = &rows[1] else {
+            panic!("expected rank 0 entry");
+        };
+        let ProcRow::Entry(rank1) = &rows[2] else {
+            panic!("expected rank 1 entry");
+        };
+        let line0 = CellLine::new(render_entry_spans(rank0, false, &cmd_col, &pal)).plain_text();
+        let line1 = CellLine::new(render_entry_spans(rank1, false, &cmd_col, &pal)).plain_text();
+        assert_eq!(line0.chars().count(), 34);
+        assert!(line0.ends_with(" (rank 0)"), "{line0:?}");
+        assert!(line0.contains('\u{2026}'), "{line0:?}");
+        assert!(line1.ends_with(" (rank 1)"), "{line1:?}");
+
+        // Wide column fits full command + suffix without ellipsis; tiny column clips safely.
+        assert_eq!(
+            format_command_cell("├ python train.py", " (rank 0)", 30),
+            "├ python train.py (rank 0)    "
+        );
+        assert_eq!(
+            format_command_cell("├ python train.py", " (rank 0)", 8)
+                .chars()
+                .count(),
+            8
+        );
     }
 }

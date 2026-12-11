@@ -574,6 +574,13 @@ fn evaluate_health_alerts(taken_at: SystemTime, gpu: &GpuSample, out: &mut Vec<A
     let retired = gpu.health.retired_pages_pending.value() == Some(true);
     let remapped = gpu.health.remapped_rows_uncorrectable.value().unwrap_or(0);
     if retired || remapped > 0 {
+        let text = if retired {
+            format!("GPU{idx} row remap pending")
+        } else if remapped == 1 {
+            format!("GPU{idx} 1 row remapped")
+        } else {
+            format!("GPU{idx} {remapped} rows remapped")
+        };
         let long_text = match (retired, remapped > 0) {
             (true, true) => format!(
                 "GPU {idx}: retired pages await reset and {remapped} uncorrectable row remap(s) occurred."
@@ -587,7 +594,7 @@ fn evaluate_health_alerts(taken_at: SystemTime, gpu: &GpuSample, out: &mut Vec<A
             key: AlertKey::RowRemapPending { gpu: idx },
             level: AlertLevel::Warn,
             gpu_index: idx,
-            text: format!("GPU{idx} row remap pending"),
+            text,
             short_text: format!("GPU{idx} remap"),
             long_text,
             active: true,
@@ -974,8 +981,16 @@ mod tests {
             },
             ..GpuSample::default()
         };
-        let remapped_only = GpuSample {
+        let remapped_single = GpuSample {
             index: 2,
+            health: Health {
+                remapped_rows_uncorrectable: Reading::Value(1),
+                ..Health::default()
+            },
+            ..GpuSample::default()
+        };
+        let remapped_only = GpuSample {
+            index: 4,
             health: Health {
                 remapped_rows_uncorrectable: Reading::Value(4),
                 ..Health::default()
@@ -989,29 +1004,12 @@ mod tests {
             ..GpuSample::default()
         };
         let inputs = [
+            plain_input(&retired_only),
+            plain_input(&remapped_single),
+            plain_input(&remapped_only),
             GpuAlertInput {
-                sample: &retired_only,
-                reconnecting: false,
-                new_xid: None,
-                power_cap_fraction_60s: 0.0,
-                thermal_60s: false,
-                link_rates: &[],
-            },
-            GpuAlertInput {
-                sample: &remapped_only,
-                reconnecting: false,
-                new_xid: None,
-                power_cap_fraction_60s: 0.0,
-                thermal_60s: false,
-                link_rates: &[],
-            },
-            GpuAlertInput {
-                sample: &reconnecting_bad,
                 reconnecting: true,
-                new_xid: None,
-                power_cap_fraction_60s: 0.0,
-                thermal_60s: false,
-                link_rates: &[],
+                ..plain_input(&reconnecting_bad)
             },
         ];
         let small_hold = [IdleJobHold {
@@ -1022,11 +1020,13 @@ mod tests {
             held_bytes: 200 << 20, // 0.2 GiB
         }];
         let alerts = evaluate_tick_alerts(t, &inputs, &small_hold);
-        assert_eq!(alerts.len(), 3);
+        assert_eq!(alerts.len(), 4);
         assert_eq!(alerts[0].text, "GPU1 row remap pending");
         assert!(alerts[0].long_text.contains("awaiting a device reset"));
-        assert_eq!(alerts[1].text, "GPU2 row remap pending");
-        assert!(alerts[1].long_text.contains("4 row(s)"));
-        assert!(alerts[2].text.contains("0.2 GB"));
+        assert_eq!(alerts[1].text, "GPU2 1 row remapped");
+        assert!(alerts[1].long_text.contains("1 row(s)"));
+        assert_eq!(alerts[2].text, "GPU4 4 rows remapped");
+        assert!(alerts[2].long_text.contains("4 row(s)"));
+        assert!(alerts[3].text.contains("0.2 GB"));
     }
 }

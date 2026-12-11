@@ -25,8 +25,15 @@ const TABS: [(u8, &str, &str, ViewId); 4] = [
 /// Renders the centered minimum-size notice for terminals smaller than `40 × 10`.
 #[must_use]
 pub fn render_too_small(width: usize, height: usize, pal: &Palette) -> Vec<CellLine> {
+    let lead = if width >= 20 {
+        "smtop needs at least"
+    } else if width >= 12 {
+        "minimum size"
+    } else {
+        "min size"
+    };
     let messages = [
-        "smtop needs at least".to_owned(),
+        lead.to_owned(),
         "40 \u{d7} 10".to_owned(),
         format!("now {width} \u{d7} {height}"),
     ];
@@ -68,12 +75,12 @@ fn dcgm_status_forms(status: DcgmStatus, pal: &Palette) -> Vec<(&'static str, St
         DcgmStatus::Demo => vec![("DCGM \u{2713}", dim)],
         DcgmStatus::ProfilingPaused => vec![
             ("DCGM \u{2713} \u{b7} profiling paused", warn),
-            ("DCGM \u{2713}", warn),
+            ("profiling paused", warn),
         ],
         DcgmStatus::ProfilingReleased => {
             vec![
                 ("DCGM \u{2713} \u{b7} counters released", warn),
-                ("DCGM \u{2713}", warn),
+                ("counters released", warn),
             ]
         }
         DcgmStatus::Reconnecting => vec![("DCGM \u{2717} reconnecting", bad)],
@@ -439,6 +446,23 @@ mod tests {
         assert!(text.contains("smtop needs at least"));
         assert!(text.contains("40 × 10"));
         assert!(text.contains("now 30 × 8"));
+
+        let narrow_15 = render_too_small(15, 4, &pal)
+            .iter()
+            .map(|l| fit_line_checked(l, 15).0.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!narrow_15.contains('\u{2026}'), "{narrow_15}");
+        assert!(narrow_15.contains("minimum size"), "{narrow_15}");
+        assert!(narrow_15.contains("40 × 10"), "{narrow_15}");
+        assert!(narrow_15.contains("now 15 × 4"), "{narrow_15}");
+
+        let narrow_10 = render_too_small(10, 4, &pal)
+            .iter()
+            .map(|l| fit_line_checked(l, 10).0.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(narrow_10.contains("min size"), "{narrow_10}");
     }
 
     #[test]
@@ -483,6 +507,22 @@ mod tests {
         let wide = fit_line_checked(&render_header(&m_conn, &st, 0, 140, &pal), 140).0;
         assert!(wide.plain_text().contains("holding GPU counters"));
         assert_eq!(wide.hit_at(8), Some(HitTarget::Tab(0)));
+
+        // Medium widths (105 cols, or 120 cols with a breadcrumb) retain released/paused text.
+        let m_rel = model_with_status(DcgmStatus::ProfilingReleased, "node-gpu-008", 8, false);
+        let med_rel = fit_line_checked(&render_header(&m_rel, &st, 0, 105, &pal), 105).0;
+        assert!(
+            med_rel.plain_text().contains("counters released"),
+            "{}",
+            med_rel.plain_text()
+        );
+        let m_pau = model_with_status(DcgmStatus::ProfilingPaused, "node-gpu-008", 8, false);
+        let med_pau = fit_line_checked(&render_header(&m_pau, &st, 0, 105, &pal), 105).0;
+        assert!(
+            med_pau.plain_text().contains("profiling paused"),
+            "{}",
+            med_pau.plain_text()
+        );
 
         // Empty hostname and 0-GPU snapshots degrade cleanly.
         let m_host_only = model_with_status(DcgmStatus::Connected, "node-empty", 0, false);

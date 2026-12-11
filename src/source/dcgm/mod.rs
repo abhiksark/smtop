@@ -8,6 +8,7 @@
 #![allow(unsafe_code)]
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use crate::source::SourceError;
 
@@ -37,11 +38,42 @@ use value::{FieldReading, Value};
 /// Fields watched by [`check`] to verify device metadata, utilization and profiling.
 pub(crate) const CHECK_FIELDS: [u16; 3] = [FI_DEV_NAME, FI_DEV_GPU_UTIL, FI_PROF_SM_ACTIVE];
 
+/// Kernel/device paths indicating an `NVIDIA` driver is present on the host or container.
+const NVIDIA_DRIVER_PATHS: [&str; 3] = [
+    "/proc/driver/nvidia",
+    "/dev/nvidiactl",
+    "/sys/module/nvidia",
+];
+
+/// Returns whether any candidate `NVIDIA` driver path exists.
+pub(crate) fn any_driver_path_exists(paths: &[&Path]) -> bool {
+    paths.iter().any(|p| p.exists())
+}
+
 /// Maps a `dcgmConnect_v2` return code and its error string to [`SourceError`].
 pub(crate) fn connect_error(code: i32, text: &str) -> SourceError {
+    let refs = NVIDIA_DRIVER_PATHS.map(Path::new);
+    connect_error_for_host(code, text, any_driver_path_exists(&refs))
+}
+
+/// Maps a `dcgmConnect_v2` return code to [`SourceError`] given whether the host has an
+/// `NVIDIA` driver present.
+pub(crate) fn connect_error_for_host(
+    code: i32,
+    text: &str,
+    has_nvidia_driver: bool,
+) -> SourceError {
     match code {
         sys::DCGM_ST_CONNECTION_NOT_VALID | sys::DCGM_ST_TIMEOUT => {
-            SourceError::HostEngineUnreachable
+            if has_nvidia_driver {
+                SourceError::HostEngineUnreachable
+            } else {
+                SourceError::Other(
+                    "No NVIDIA driver or GPUs found on this host. \
+                     Run smtop on a GPU node, or pass --demo."
+                        .to_owned(),
+                )
+            }
         }
         sys::DCGM_ST_VER_MISMATCH => SourceError::Other(
             "The DCGM host engine does not accept smtop's DCGM 4.5 API version. \
@@ -295,15 +327,41 @@ mod tests {
     }
 
     #[test]
-    fn connect_error_maps_unreachable() {
+    fn connect_error_maps_unreachable_and_gpuless_hosts() {
         assert!(matches!(
-            connect_error(sys::DCGM_ST_CONNECTION_NOT_VALID, "not valid"),
+            connect_error_for_host(sys::DCGM_ST_CONNECTION_NOT_VALID, "not valid", true),
             SourceError::HostEngineUnreachable
         ));
         assert!(matches!(
-            connect_error(sys::DCGM_ST_TIMEOUT, "timed out"),
+            connect_error_for_host(sys::DCGM_ST_TIMEOUT, "timed out", true),
             SourceError::HostEngineUnreachable
         ));
+
+        let gpuless = connect_error_for_host(sys::DCGM_ST_CONNECTION_NOT_VALID, "not valid", false);
+        assert!(
+            gpuless
+                .to_string()
+                .contains("No NVIDIA driver or GPUs found on this host"),
+            "{gpuless}"
+        );
+        assert!(gpuless.to_string().contains("--demo"), "{gpuless}");
+
+        let gpuless_timeout = connect_error_for_host(sys::DCGM_ST_TIMEOUT, "timed out", false);
+        assert!(
+            gpuless_timeout
+                .to_string()
+                .contains("No NVIDIA driver or GPUs found on this host"),
+            "{gpuless_timeout}"
+        );
+
+        assert!(!any_driver_path_exists(&[
+            Path::new("/nonexistent/smtop-driver-a"),
+            Path::new("/nonexistent/smtop-driver-b"),
+        ]));
+        assert!(any_driver_path_exists(&[
+            Path::new("/nonexistent/smtop-driver-a"),
+            Path::new("."),
+        ]));
     }
 
     #[test]

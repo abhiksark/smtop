@@ -4,7 +4,8 @@
 
 //! 10-sample medians, ordered hint rules, and `?` (`Why`) evidence reports.
 
-use crate::model::ring::{Ring, median_f32};
+use crate::model::history::GpuHistory;
+use crate::model::ring::{Ring, median_f32, median_f64};
 use crate::snapshot::{DcgmStatus, reasons};
 
 /// Number of recent ticks used for hint medians and power-cap majority checks.
@@ -39,6 +40,8 @@ pub enum HintKind {
     CommBound,
     /// `SM` active is high (`> 50%`) while warp occupancy is low (`< 15%`).
     LowOccupancy,
+    /// `SM`s are active (`>= 5%`) with near-zero tensor, `HBM`, `FP` pipe, and link traffic (`barrier` spin-wait).
+    SpinWait,
     /// No single bottleneck dominates.
     #[default]
     Mixed,
@@ -58,6 +61,7 @@ impl HintKind {
             Self::HbmBound => "HBM-bound",
             Self::CommBound => "comm-bound",
             Self::LowOccupancy => "low occupancy",
+            Self::SpinWait => "spin-wait",
             Self::Mixed => "mixed",
             Self::NoCounters => "no counters",
         }
@@ -68,9 +72,12 @@ impl HintKind {
     pub const fn tone(self) -> HintTone {
         match self {
             Self::ComputeOk => HintTone::Ok,
-            Self::PowerCap | Self::Idle | Self::HbmBound | Self::CommBound | Self::LowOccupancy => {
-                HintTone::Warn
-            }
+            Self::PowerCap
+            | Self::Idle
+            | Self::HbmBound
+            | Self::CommBound
+            | Self::LowOccupancy
+            | Self::SpinWait => HintTone::Warn,
             Self::Free | Self::Mixed | Self::NoCounters => HintTone::Dim,
         }
     }
@@ -121,8 +128,14 @@ pub struct HintMedians {
     pub dram_active: Option<f32>,
     /// Median `NVLink` utilization (`max(tx, rx) / capacity`) in the last 10 ticks.
     pub nvlink_util: Option<f32>,
+    /// Median `PCIe` utilization (`max(tx, rx) / capacity`) in the last 10 ticks.
+    pub pcie_util: Option<f32>,
+    /// Median maximum non-tensor `FP` pipe active ratio (`max(fp16, fp32, fp64)`) in the last 10 ticks.
+    pub fp_pipe_active: Option<f32>,
     /// Median coarse `GPU` utilization (`DCGM` field 203) in the last 10 ticks.
     pub gpu_util: Option<f32>,
+    /// Median `SM` clock frequency in megahertz in the last 10 ticks.
+    pub sm_clock_mhz: Option<u32>,
     /// Whether `SW_POWER_CAP` was set in strictly more than half of non-blank samples.
     pub power_cap_flag: bool,
     /// Count of non-blank samples with `SW_POWER_CAP` set in the last 10 ticks.
@@ -180,6 +193,10 @@ pub struct WhyReport {
     pub evidence: HintEvidence,
     /// Ordered rule table evaluated top-to-bottom, with `matched` set on the winner.
     pub rules: Vec<HintRuleEntry>,
+    /// Optional within-job straggler or barrier spin-wait comparison against peer `GPU`s.
+    pub peer_note: Option<String>,
+    /// Whether `peer_note` highlights an active warning on this `GPU` or job.
+    pub peer_warn: bool,
 }
 
 /// Evaluates `SW_POWER_CAP` (`0x4`) strict-majority (`hits * 2 > total`) over non-blank samples.
@@ -201,6 +218,34 @@ where
 
 /// Computes 10-sample medians from recent per-`GPU` history rings.
 #[must_use]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub fn compute_medians_from_history(history: &GpuHistory) -> HintMedians {
+    let mut m = compute_medians(
+        &history.sm_active,
+        &history.sm_occupancy,
+        &history.tensor_active,
+        &history.dram_active,
+        &history.nvlink_util,
+        &history.gpu_util,
+        &history.event_reasons,
+    );
+    let med =
+        |ring: &Ring<Option<f32>>| median_f32(ring.iter_last(MEDIAN_WINDOW).flatten().copied());
+    m.pcie_util = med(&history.pcie_util);
+    m.fp_pipe_active = med(&history.fp_pipe_active);
+    m.sm_clock_mhz = median_f64(
+        history
+            .sm_clock_mhz
+            .iter_last(MEDIAN_WINDOW)
+            .flatten()
+            .map(|&mhz| f64::from(mhz)),
+    )
+    .map(|v| v.round() as u32);
+    m
+}
+
+/// Computes 10-sample medians from core per-`GPU` history rings.
+#[must_use]
 pub fn compute_medians(
     sm_active: &Ring<Option<f32>>,
     sm_occupancy: &Ring<Option<f32>>,
@@ -221,7 +266,10 @@ pub fn compute_medians(
         tensor_active: med(tensor_active),
         dram_active: med(dram_active),
         nvlink_util: med(nvlink_util),
+        pcie_util: None,
+        fp_pipe_active: None,
         gpu_util: med(gpu_util),
+        sm_clock_mhz: None,
         power_cap_flag,
         power_cap_hits,
         power_cap_samples,
@@ -243,7 +291,13 @@ pub fn evaluate_hint(gpu_index: u32, dcgm: DcgmStatus, evidence: HintEvidence) -
         } else {
             "SM active under 5% (processes not visible from this session)"
         };
-        let candidates: [(HintKind, &'static str, bool); 8] = [
+        let is_spin_wait = sm >= 0.05
+            && m.tensor_active.is_some_and(|v| v < 0.01)
+            && m.dram_active.is_some_and(|v| v < 0.01)
+            && m.fp_pipe_active.is_none_or(|v| v < 0.01)
+            && m.nvlink_util.is_none_or(|v| v < 0.01)
+            && m.pcie_util.is_none_or(|v| v < 0.01);
+        let candidates: [(HintKind, &'static str, bool); 9] = [
             (
                 HintKind::PowerCap,
                 "the driver is cutting clocks to stay under the power limit",
@@ -278,6 +332,11 @@ pub fn evaluate_hint(gpu_index: u32, dcgm: DcgmStatus, evidence: HintEvidence) -
                 HintKind::LowOccupancy,
                 "SM active over 50% but occupancy under 15%",
                 sm > 0.50 && m.sm_occupancy.is_some_and(|v| v < 0.15),
+            ),
+            (
+                HintKind::SpinWait,
+                "SMs active with zero tensor, HBM, and link traffic (barrier wait)",
+                is_spin_wait,
             ),
             (HintKind::Mixed, "no single limit stands out", true),
         ];
@@ -345,6 +404,8 @@ fn build_report(
         profiling_available,
         evidence,
         rules,
+        peer_note: None,
+        peer_warn: false,
     }
 }
 
@@ -361,7 +422,10 @@ mod tests {
                 tensor_active: Some(0.20),
                 dram_active: Some(0.20),
                 nvlink_util: Some(0.20),
+                pcie_util: Some(0.05),
+                fp_pipe_active: Some(0.05),
                 gpu_util: Some(0.50),
+                sm_clock_mhz: Some(1980),
                 power_cap_flag: false,
                 power_cap_hits: 0,
                 power_cap_samples: 10,
@@ -614,5 +678,38 @@ mod tests {
         assert!(m.power_cap_flag);
         assert_eq!(m.power_cap_hits, 5);
         assert_eq!(m.power_cap_samples, 8);
+    }
+
+    #[test]
+    fn spin_wait_hint_detects_barrier_polling_without_false_positives_on_fp_or_links() {
+        let mut spin = active_evidence();
+        spin.medians.sm_active = Some(0.12);
+        spin.medians.sm_occupancy = Some(0.03);
+        spin.medians.tensor_active = Some(0.0);
+        spin.medians.dram_active = Some(0.0);
+        spin.medians.fp_pipe_active = Some(0.0);
+        spin.medians.nvlink_util = Some(0.0);
+        spin.medians.pcie_util = Some(0.0);
+        let r_spin = evaluate_hint(0, DcgmStatus::Connected, spin);
+        assert_why_invariants(&r_spin, HintKind::SpinWait, HintTone::Warn);
+        assert_eq!(r_spin.hint.label, "spin-wait");
+
+        // Active FP32 SIMT compute in cache is NOT a spin-wait.
+        let mut fp_busy = spin;
+        fp_busy.medians.fp_pipe_active = Some(0.15);
+        let r_fp = evaluate_hint(0, DcgmStatus::Connected, fp_busy);
+        assert_why_invariants(&r_fp, HintKind::Mixed, HintTone::Dim);
+
+        // Active PCIe transfer (such as checkpoint offload) is NOT a spin-wait.
+        let mut pcie_busy = spin;
+        pcie_busy.medians.pcie_util = Some(0.25);
+        let r_pcie = evaluate_hint(0, DcgmStatus::Connected, pcie_busy);
+        assert_why_invariants(&r_pcie, HintKind::Mixed, HintTone::Dim);
+
+        // Active NVLink traffic is NOT a spin-wait.
+        let mut nv_busy = spin;
+        nv_busy.medians.nvlink_util = Some(0.10);
+        let r_nv = evaluate_hint(0, DcgmStatus::Connected, nv_busy);
+        assert_why_invariants(&r_nv, HintKind::Mixed, HintTone::Dim);
     }
 }

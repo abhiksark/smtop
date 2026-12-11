@@ -99,6 +99,23 @@ pub enum AlertKey {
         /// Job root process id.
         root_pid: u32,
     },
+    /// Within-job straggler `GPU` persisting for 30 consecutive ticks.
+    JobStraggler {
+        /// Job root process id.
+        root_pid: u32,
+        /// Lagging `DCGM` `GPU` index.
+        gpu: u32,
+    },
+    /// Job `GPU`s stuck in collective `spin-wait` for 30 consecutive ticks.
+    JobSpinWait {
+        /// Job root process id.
+        root_pid: u32,
+    },
+    /// Unattributed `GPU` stuck in `spin-wait` for 30 consecutive ticks (when processes are hidden).
+    GpuSpinWait {
+        /// `DCGM` `GPU` index.
+        gpu: u32,
+    },
 }
 
 /// One active or recently-cleared alert ready for display in the alert strip or `Alerts` view.
@@ -353,6 +370,104 @@ where
         }
     }
     out
+}
+
+/// Consecutive samples (`30` at 1 Hz) required before firing a sustained straggler or spin-wait alert.
+pub const STRAGGLER_HOLD_SAMPLES: usize = 30;
+
+/// Summary of a sustained within-job straggler ready to emit an [`Alert`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SustainedStraggler {
+    /// Root `PID` of the job.
+    pub root_pid: u32,
+    /// Shortened job name.
+    pub job_name: String,
+    /// Attributed straggler record.
+    pub straggler: crate::model::jobs::JobStraggler,
+}
+
+/// Summary of a sustained collective `spin-wait` ready to emit an [`Alert`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SustainedSpinWait {
+    /// Optional root `PID` of the job (`None` when process visibility is unavailable).
+    pub root_pid: Option<u32>,
+    /// Optional shortened job name.
+    pub job_name: Option<String>,
+    /// Sorted `GPU` indices spinning in barrier wait for `>= 30` ticks.
+    pub gpus: Vec<u32>,
+}
+
+/// Appends sustained straggler and collective `spin-wait` alerts onto `out`.
+pub fn append_workload_alerts(
+    taken_at: SystemTime,
+    stragglers: &[SustainedStraggler],
+    spin_waits: &[SustainedSpinWait],
+    out: &mut Vec<Alert>,
+) {
+    for item in stragglers {
+        let gpu = item.straggler.gpu_index;
+        let rank_tag = item
+            .straggler
+            .local_rank
+            .map_or_else(String::new, |r| format!(" (rank {r})"));
+        let clause = item.straggler.summary_clause();
+        out.push(Alert {
+            key: AlertKey::JobStraggler {
+                root_pid: item.root_pid,
+                gpu,
+            },
+            level: AlertLevel::Warn,
+            gpu_index: gpu,
+            text: format!(
+                "GPU{gpu} straggler \u{b7} {} ({})",
+                item.job_name,
+                item.straggler.cause.short_label()
+            ),
+            short_text: format!("GPU{gpu} straggler"),
+            long_text: format!(
+                "GPU {gpu}{rank_tag}: lagging peers in {} for 30+ seconds ({clause}).",
+                item.job_name
+            ),
+            active: true,
+            last_active_at: taken_at,
+        });
+    }
+
+    for sw in spin_waits {
+        let Some(&primary_gpu) = sw.gpus.first() else {
+            continue;
+        };
+        let gpu_range = format_gpu_list(&sw.gpus);
+        let (key, text, long_text) = if let (Some(root_pid), Some(job_name)) =
+            (sw.root_pid, sw.job_name.as_deref())
+        {
+            (
+                AlertKey::JobSpinWait { root_pid },
+                format!("GPU{gpu_range} spin-wait \u{b7} {job_name} waiting on barrier"),
+                format!(
+                    "GPU {gpu_range}: {job_name} has spent 30+ seconds spinning on SMs with zero tensor, HBM, and link traffic (likely waiting on a stalled rank or remote node)."
+                ),
+            )
+        } else {
+            (
+                AlertKey::GpuSpinWait { gpu: primary_gpu },
+                format!("GPU{gpu_range} spin-wait \u{b7} barrier stall"),
+                format!(
+                    "GPU {gpu_range}: SMs have spun for 30+ seconds with zero tensor, HBM, and link traffic (likely waiting on a collective barrier)."
+                ),
+            )
+        };
+        out.push(Alert {
+            key,
+            level: AlertLevel::Warn,
+            gpu_index: primary_gpu,
+            text,
+            short_text: format!("GPU{gpu_range} spin-wait"),
+            long_text,
+            active: true,
+            last_active_at: taken_at,
+        });
+    }
 }
 
 /// Evaluates all currently active alerts on this tick (before 60-second retention merging).
@@ -932,6 +1047,8 @@ mod tests {
             }],
             workers: WorkerSummary::default(),
             outlier_gpus: Vec::new(),
+            stragglers: Vec::new(),
+            spin_wait_gpus: Vec::new(),
         };
         let holds = find_idle_memory_jobs(
             &[job],
@@ -1028,5 +1145,51 @@ mod tests {
         assert_eq!(alerts[2].text, "GPU4 4 rows remapped");
         assert!(alerts[2].long_text.contains("4 row(s)"));
         assert!(alerts[3].text.contains("0.2 GB"));
+    }
+
+    #[test]
+    fn sustained_straggler_and_spin_wait_alerts_format_actionable_texts() {
+        use crate::model::jobs::{JobStraggler, StragglerCause};
+
+        let t = at_sec(120);
+        let stragglers = [SustainedStraggler {
+            root_pid: 4000,
+            job_name: "torchrun train.py".to_owned(),
+            straggler: JobStraggler {
+                gpu_index: 5,
+                local_rank: Some(5),
+                cause: StragglerCause::PowerCap,
+                gpu_sm_pct: 52,
+                peer_sm_pct: 87,
+                clock_mhz: Some((1410, 1980)),
+            },
+        }];
+        let spin_waits = [
+            SustainedSpinWait {
+                root_pid: Some(5000),
+                job_name: Some("torchrun pretrain.py".to_owned()),
+                gpus: vec![0, 1, 2, 3],
+            },
+            SustainedSpinWait {
+                root_pid: None,
+                job_name: None,
+                gpus: vec![7],
+            },
+        ];
+
+        let mut out = Vec::new();
+        append_workload_alerts(t, &stragglers, &spin_waits, &mut out);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].gpu_index, 5);
+        assert!(out[0].text.contains("GPU5 straggler"), "{}", out[0].text);
+        assert!(out[0].text.contains("power cap"), "{}", out[0].text);
+        assert!(out[0].long_text.contains("rank 5"), "{}", out[0].long_text);
+        assert!(out[1].text.contains("GPU0-3 spin-wait"), "{}", out[1].text);
+        assert!(
+            out[1].long_text.contains("torchrun pretrain.py"),
+            "{}",
+            out[1].long_text
+        );
+        assert!(out[2].text.contains("GPU7 spin-wait"), "{}", out[2].text);
     }
 }

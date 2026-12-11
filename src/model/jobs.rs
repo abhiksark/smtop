@@ -145,6 +145,106 @@ pub struct Job {
     pub workers: WorkerSummary,
     /// Sorted `GPU` indices within this job marked as `SM` active outliers (`◆`).
     pub outlier_gpus: Vec<u32>,
+    /// Attributed straggler `GPU`s within this job, ordered by `GPU` index.
+    pub stragglers: Vec<JobStraggler>,
+    /// Sorted `GPU` indices within this job currently in `spin-wait`.
+    pub spin_wait_gpus: Vec<u32>,
+}
+
+/// Root cause attributed to a within-job straggler `GPU`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StragglerCause {
+    /// Thermal or hardware slowdown is cutting `SM` clocks relative to job peers.
+    ThermalThrottle,
+    /// Software power limit is cutting `SM` clocks relative to job peers.
+    PowerCap,
+    /// `SM` clock is at least 15% below the job's peer median without a throttle flag.
+    ClockDeficit,
+    /// Rising `NVLink` errors on this `GPU` coincide with lagging throughput.
+    LinkDegraded,
+    /// `GPU` is nearly idle (`< 5%`) while its job peers are active or spin-waiting (`host/CPU` stall).
+    RankStalled,
+    /// `GPU` stays busy (`> median + 15%`) while a majority of its job peers wait.
+    BusyWhilePeersWait,
+    /// `SM` activity lags job peers by more than 12 percentage points without hardware throttling.
+    LoadImbalance,
+}
+
+impl StragglerCause {
+    /// Short human-readable cause label for `Jobs` and `Alerts` summaries.
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::ThermalThrottle => "thermal throttle",
+            Self::PowerCap => "power cap",
+            Self::ClockDeficit => "clock deficit",
+            Self::LinkDegraded => "NVLink errors",
+            Self::RankStalled => "rank stalled",
+            Self::BusyWhilePeersWait => "busy while peers wait",
+            Self::LoadImbalance => "load skew",
+        }
+    }
+}
+
+/// Diagnostic record for one straggler `GPU` within a multi-`GPU` [`Job`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobStraggler {
+    /// `DCGM` `GPU` index of the straggler.
+    pub gpu_index: u32,
+    /// Local rank index on this `GPU`, if uniquely mapped.
+    pub local_rank: Option<u32>,
+    /// Attributed primary cause.
+    pub cause: StragglerCause,
+    /// This `GPU`'s 10-second median `SM` active percentage (`0..=100`).
+    pub gpu_sm_pct: u32,
+    /// Job peer median `SM` active percentage (`0..=100`).
+    pub peer_sm_pct: u32,
+    /// Optional `(gpu_mhz, peer_mhz)` when clock deficit (`>= 10%`) contributes.
+    pub clock_mhz: Option<(u32, u32)>,
+}
+
+impl JobStraggler {
+    /// Formats a concise detail clause such as `"power cap 1410/1980 MHz, SM 52% vs 87%"`.
+    #[must_use]
+    pub fn summary_clause(&self) -> String {
+        let cause = match (self.cause, self.clock_mhz) {
+            (
+                StragglerCause::ThermalThrottle
+                | StragglerCause::PowerCap
+                | StragglerCause::ClockDeficit,
+                Some((g_mhz, p_mhz)),
+            ) => format!("{} {g_mhz}/{p_mhz} MHz", self.cause.short_label()),
+            _ => self.cause.short_label().to_owned(),
+        };
+        format!("{cause}, SM {}% vs {}%", self.gpu_sm_pct, self.peer_sm_pct)
+    }
+}
+
+/// Active clock-throttle state on one `GPU` for within-job straggler attribution.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PeerThrottle {
+    /// No active power-cap or thermal/hardware slowdown.
+    #[default]
+    None,
+    /// Software power limit is cutting clocks.
+    PowerCap,
+    /// Thermal or hardware slowdown is cutting clocks.
+    ThermalOrHw,
+}
+
+/// Per-`GPU` peer comparison inputs fed into [`analyze_job_stragglers`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuPeerSignal {
+    /// 10-second median `SM` active ratio (`0.0..=1.0`).
+    pub sm_active: Option<f32>,
+    /// 10-second median `SM` clock in megahertz.
+    pub sm_clock_mhz: Option<u32>,
+    /// Active clock-throttle classification.
+    pub throttle: PeerThrottle,
+    /// Whether any `NVLink` lane has rising error counters over the last minute.
+    pub has_link_errors: bool,
+    /// Whether this `GPU`'s current 10-second hint is [`SpinWait`](crate::model::HintKind::SpinWait).
+    pub spin_waiting: bool,
 }
 
 fn basename(path: &str) -> &str {
@@ -424,6 +524,8 @@ fn build_job(
         ranks,
         workers,
         outlier_gpus: Vec::new(),
+        stragglers: Vec::new(),
+        spin_wait_gpus: Vec::new(),
     }
 }
 
@@ -656,6 +758,186 @@ fn shorten_model_server(prog: &str, rest: &[&str]) -> String {
     } else {
         format!("{prog} {}", parts.join(" "))
     }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn pct_u32(fraction: f32) -> u32 {
+    if !fraction.is_finite() {
+        return 0;
+    }
+    (fraction.clamp(0.0, 1.0) * 100.0).round() as u32
+}
+
+fn rank_for_gpu(job: &Job, gpu_index: u32) -> Option<u32> {
+    let mut matched = None;
+    for (idx, rank) in job.ranks.iter().enumerate() {
+        if rank.gpus.contains(&gpu_index) {
+            if matched.is_some() {
+                return None;
+            }
+            let rk = rank.local_rank.or_else(|| {
+                (job.ranks.len() > 1)
+                    .then(|| u32::try_from(idx).ok())
+                    .flatten()
+            });
+            matched = Some(rk);
+        }
+    }
+    matched.flatten()
+}
+
+const fn classify_under_active_cause(
+    sig: GpuPeerSignal,
+    gpu_sm: f32,
+    peer_sm: f32,
+    clock_deficit_15: bool,
+) -> StragglerCause {
+    match sig.throttle {
+        PeerThrottle::ThermalOrHw => StragglerCause::ThermalThrottle,
+        PeerThrottle::PowerCap => StragglerCause::PowerCap,
+        PeerThrottle::None => {
+            if clock_deficit_15 {
+                StragglerCause::ClockDeficit
+            } else if sig.has_link_errors {
+                StragglerCause::LinkDegraded
+            } else if gpu_sm < 0.05 && peer_sm >= 0.05 {
+                StragglerCause::RankStalled
+            } else {
+                StragglerCause::LoadImbalance
+            }
+        }
+    }
+}
+
+const fn classify_stretched_cause(
+    sig: GpuPeerSignal,
+    clock_deficit_15: bool,
+    majority_peers_waiting: bool,
+) -> Option<StragglerCause> {
+    match sig.throttle {
+        PeerThrottle::ThermalOrHw => Some(StragglerCause::ThermalThrottle),
+        PeerThrottle::PowerCap => Some(StragglerCause::PowerCap),
+        PeerThrottle::None => {
+            if clock_deficit_15 {
+                Some(StragglerCause::ClockDeficit)
+            } else if majority_peers_waiting {
+                Some(StragglerCause::BusyWhilePeersWait)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn evaluate_single_job_stragglers<S: std::hash::BuildHasher>(
+    job: &mut Job,
+    signals: &HashMap<u32, GpuPeerSignal, S>,
+    outliers: &mut HashSet<u32>,
+) {
+    job.outlier_gpus.clear();
+    job.stragglers.clear();
+    job.spin_wait_gpus = job
+        .gpus
+        .iter()
+        .copied()
+        .filter(|g| signals.get(g).is_some_and(|s| s.spin_waiting))
+        .collect();
+
+    if job.gpus.len() < OUTLIER_MIN_GPUS {
+        return;
+    }
+    let available: Vec<(u32, GpuPeerSignal, f32)> = job
+        .gpus
+        .iter()
+        .filter_map(|&g| {
+            let sig = signals.get(&g).copied()?;
+            sig.sm_active.map(|sm| (g, sig, sm))
+        })
+        .collect();
+    if available.len() < OUTLIER_MIN_GPUS {
+        return;
+    }
+    let Some(peer_sm) = median_f32(available.iter().map(|&(_, _, sm)| sm)) else {
+        return;
+    };
+    let peer_clk = median_f32(
+        available
+            .iter()
+            .filter_map(|&(_, sig, _)| sig.sm_clock_mhz.map(|c| c as f32)),
+    )
+    .map(|c| c.round() as u32);
+    let peer_sm_pct = pct_u32(peer_sm);
+
+    for &(gpu_index, sig, gpu_sm) in &available {
+        let other_count = available.len() - 1;
+        let other_spin = available
+            .iter()
+            .filter(|&&(g, s, _)| g != gpu_index && s.spin_waiting)
+            .count();
+        let other_waiting = available
+            .iter()
+            .filter(|&&(g, s, sm)| g != gpu_index && (s.spin_waiting || sm < 0.05))
+            .count();
+        let majority_peers_spin = other_count > 0 && other_spin * 2 > other_count;
+        let majority_peers_waiting = other_count > 0 && other_waiting * 2 > other_count;
+
+        let clock_mhz = sig
+            .sm_clock_mhz
+            .zip(peer_clk)
+            .filter(|&(gc, pc)| pc > 0 && u64::from(gc) * 100 <= u64::from(pc) * 90);
+        let clock_deficit_15 = sig
+            .sm_clock_mhz
+            .zip(peer_clk)
+            .is_some_and(|(gc, pc)| pc > 0 && u64::from(gc) * 100 <= u64::from(pc) * 85);
+
+        let under_active =
+            gpu_sm + OUTLIER_THRESHOLD < peer_sm || (majority_peers_spin && gpu_sm < 0.03);
+        let over_active = gpu_sm > peer_sm + OUTLIER_THRESHOLD;
+        if under_active || over_active {
+            job.outlier_gpus.push(gpu_index);
+            outliers.insert(gpu_index);
+        }
+
+        let cause = if under_active {
+            Some(classify_under_active_cause(
+                sig,
+                gpu_sm,
+                peer_sm,
+                clock_deficit_15,
+            ))
+        } else if gpu_sm > peer_sm + 0.15 {
+            classify_stretched_cause(sig, clock_deficit_15, majority_peers_waiting)
+        } else {
+            None
+        };
+        if let Some(cause) = cause {
+            job.stragglers.push(JobStraggler {
+                gpu_index,
+                local_rank: rank_for_gpu(job, gpu_index),
+                cause,
+                gpu_sm_pct: pct_u32(gpu_sm),
+                peer_sm_pct,
+                clock_mhz,
+            });
+        }
+    }
+}
+
+/// Analyzes within-job stragglers, root causes, and `spin-wait` `GPU`s, returning all outlier `GPU` indices.
+pub fn analyze_job_stragglers<S: std::hash::BuildHasher>(
+    jobs: &mut [Job],
+    signals: &HashMap<u32, GpuPeerSignal, S>,
+) -> HashSet<u32> {
+    let mut outliers = HashSet::new();
+    for job in jobs {
+        evaluate_single_job_stragglers(job, signals, &mut outliers);
+    }
+    outliers
 }
 
 /// Marks within-job `SM` active outliers (`◆`) on jobs spanning at least 3 `GPU`s
@@ -1338,5 +1620,226 @@ mod tests {
 
         assert_eq!(jobs[3].root_pid, 800);
         assert_eq!(jobs[3].name, "accelerate finetune.py");
+    }
+
+    fn make_four_rank_job() -> Job {
+        let gpus = make_gpus(4);
+        let mut host_procs = vec![proc_entry(
+            1000,
+            1,
+            "torchrun",
+            Some("torchrun train.py"),
+            None,
+            0.1,
+            None,
+        )];
+        let mut gpu_procs = Vec::new();
+        for g in 0..4_u32 {
+            host_procs.push(proc_entry(
+                1010 + g,
+                1000,
+                "python",
+                None,
+                Some(g),
+                1.0,
+                None,
+            ));
+            gpu_procs.push(GpuProcess {
+                pid: 1010 + g,
+                gpu_uuid: format!("GPU-{g}"),
+                gpu_instance: None,
+                used_bytes: Some(40 << 30),
+                share: None,
+            });
+        }
+        group_jobs(&gpus, &ProcessList::Listed(gpu_procs), &host_procs)
+            .into_iter()
+            .next()
+            .unwrap()
+    }
+
+    #[test]
+    fn analyze_job_stragglers_attributes_throttles_link_errors_and_stalls() {
+        let peer = GpuPeerSignal {
+            sm_active: Some(0.86),
+            sm_clock_mhz: Some(1980),
+            ..GpuPeerSignal::default()
+        };
+
+        // 1. Power-capped clock straggler.
+        let mut jobs = vec![make_four_rank_job()];
+        let mut sigs = HashMap::from([(0, peer), (1, peer), (2, peer), (3, peer)]);
+        sigs.insert(
+            2,
+            GpuPeerSignal {
+                sm_active: Some(0.52),
+                sm_clock_mhz: Some(1410),
+                throttle: PeerThrottle::PowerCap,
+                ..peer
+            },
+        );
+        let out = analyze_job_stragglers(&mut jobs, &sigs);
+        assert!(out.contains(&2));
+        assert_eq!(jobs[0].stragglers.len(), 1);
+        assert_eq!(jobs[0].stragglers[0].gpu_index, 2);
+        assert_eq!(jobs[0].stragglers[0].local_rank, Some(2));
+        assert_eq!(jobs[0].stragglers[0].cause, StragglerCause::PowerCap);
+        assert_eq!(jobs[0].stragglers[0].clock_mhz, Some((1410, 1980)));
+        assert!(
+            jobs[0].stragglers[0]
+                .summary_clause()
+                .contains("1410/1980 MHz")
+        );
+
+        // 2. Thermal throttle, clock deficit, NVLink errors, and load imbalance.
+        for (sig, expected) in [
+            (
+                GpuPeerSignal {
+                    sm_active: Some(0.50),
+                    sm_clock_mhz: Some(1350),
+                    throttle: PeerThrottle::ThermalOrHw,
+                    ..peer
+                },
+                StragglerCause::ThermalThrottle,
+            ),
+            (
+                GpuPeerSignal {
+                    sm_active: Some(0.55),
+                    sm_clock_mhz: Some(1500),
+                    ..peer
+                },
+                StragglerCause::ClockDeficit,
+            ),
+            (
+                GpuPeerSignal {
+                    sm_active: Some(0.60),
+                    has_link_errors: true,
+                    ..peer
+                },
+                StragglerCause::LinkDegraded,
+            ),
+            (
+                GpuPeerSignal {
+                    sm_active: Some(0.65),
+                    ..peer
+                },
+                StragglerCause::LoadImbalance,
+            ),
+        ] {
+            sigs.insert(3, peer);
+            sigs.insert(2, sig);
+            analyze_job_stragglers(&mut jobs, &sigs);
+            assert_eq!(jobs[0].stragglers[0].cause, expected);
+        }
+    }
+
+    #[test]
+    fn analyze_job_stragglers_detects_spin_wait_peers_and_stretched_compute() {
+        let mut jobs = vec![make_four_rank_job()];
+        let spin_peer = GpuPeerSignal {
+            sm_active: Some(0.061),
+            sm_clock_mhz: Some(1980),
+            spin_waiting: true,
+            ..GpuPeerSignal::default()
+        };
+
+        // 8-channel NCCL spin-wait (6.1% SM) on GPUs 0..3 while GPU 3 rank is stalled at 0%.
+        let mut sigs = HashMap::from([
+            (0, spin_peer),
+            (1, spin_peer),
+            (2, spin_peer),
+            (
+                3,
+                GpuPeerSignal {
+                    sm_active: Some(0.0),
+                    sm_clock_mhz: Some(1980),
+                    spin_waiting: false,
+                    ..GpuPeerSignal::default()
+                },
+            ),
+        ]);
+        let out = analyze_job_stragglers(&mut jobs, &sigs);
+        assert!(out.contains(&3));
+        assert_eq!(jobs[0].spin_wait_gpus, vec![0, 1, 2]);
+        assert_eq!(jobs[0].stragglers.len(), 1);
+        assert_eq!(jobs[0].stragglers[0].gpu_index, 3);
+        assert_eq!(jobs[0].stragglers[0].cause, StragglerCause::RankStalled);
+
+        // Stretched compute: GPU 1 stays at 85% SM while GPUs 0, 2, 3 spin-wait at 12%.
+        let spin12 = GpuPeerSignal {
+            sm_active: Some(0.12),
+            ..spin_peer
+        };
+        sigs = HashMap::from([
+            (0, spin12),
+            (
+                1,
+                GpuPeerSignal {
+                    sm_active: Some(0.85),
+                    sm_clock_mhz: Some(1980),
+                    spin_waiting: false,
+                    ..GpuPeerSignal::default()
+                },
+            ),
+            (2, spin12),
+            (3, spin12),
+        ]);
+        analyze_job_stragglers(&mut jobs, &sigs);
+        assert_eq!(jobs[0].stragglers.len(), 1);
+        assert_eq!(jobs[0].stragglers[0].gpu_index, 1);
+        assert_eq!(
+            jobs[0].stragglers[0].cause,
+            StragglerCause::BusyWhilePeersWait
+        );
+
+        // Stretched compute due to thermal/power/clock throttle, and non-straggler high-SM boost.
+        let active_peer = GpuPeerSignal {
+            sm_active: Some(0.60),
+            sm_clock_mhz: Some(1980),
+            ..GpuPeerSignal::default()
+        };
+        for (sig, expected) in [
+            (
+                GpuPeerSignal {
+                    sm_active: Some(0.85),
+                    throttle: PeerThrottle::ThermalOrHw,
+                    ..active_peer
+                },
+                Some(StragglerCause::ThermalThrottle),
+            ),
+            (
+                GpuPeerSignal {
+                    sm_active: Some(0.85),
+                    throttle: PeerThrottle::PowerCap,
+                    ..active_peer
+                },
+                Some(StragglerCause::PowerCap),
+            ),
+            (
+                GpuPeerSignal {
+                    sm_active: Some(0.85),
+                    sm_clock_mhz: Some(1500),
+                    ..active_peer
+                },
+                Some(StragglerCause::ClockDeficit),
+            ),
+            (
+                GpuPeerSignal {
+                    sm_active: Some(0.85),
+                    ..active_peer
+                },
+                None,
+            ),
+        ] {
+            sigs = HashMap::from([
+                (0, active_peer),
+                (1, sig),
+                (2, active_peer),
+                (3, active_peer),
+            ]);
+            let outliers = analyze_job_stragglers(&mut jobs, &sigs);
+            assert!(outliers.contains(&1));
+            assert_eq!(jobs[0].stragglers.first().map(|s| s.cause), expected);
+        }
     }
 }

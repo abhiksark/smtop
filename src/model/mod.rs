@@ -24,11 +24,17 @@ pub use crate::model::hints::{
 pub use crate::model::history::{
     GpuHistory, HostHistory, LinkCounterHistory, MigHistory, TimelineMetric,
 };
-pub use crate::model::jobs::{Job, JobRank, RankGpuUsage, WorkerSummary};
+pub use crate::model::jobs::{
+    GpuPeerSignal, Job, JobRank, JobStraggler, PeerThrottle, RankGpuUsage, StragglerCause,
+    WorkerSummary,
+};
 pub use crate::model::patterns::{PatternKind, PatternNote, TimelineReport};
 pub use crate::model::ring::{HISTORY_LEN, Ring};
 
-use crate::model::alerts::{AlertTracker, GpuAlertInput, MINUTE_WINDOW};
+use crate::model::alerts::{
+    AlertTracker, GpuAlertInput, MINUTE_WINDOW, STRAGGLER_HOLD_SAMPLES, SustainedSpinWait,
+    SustainedStraggler,
+};
 use crate::snapshot::{DcgmStatus, GpuSample, MigSample, ProcessList, Snapshot, reasons};
 
 /// Derived state and history for one `MIG` slice on a `GPU`.
@@ -93,6 +99,8 @@ pub struct GpuState {
     pub migs: Vec<MigState>,
     xid_state: XidBaseline,
     link_counters: BTreeMap<u8, LinkCounterHistory>,
+    straggler_streak: usize,
+    spin_wait_streak: usize,
 }
 
 impl GpuState {
@@ -115,6 +123,8 @@ impl GpuState {
             migs: Vec::new(),
             xid_state: XidBaseline::Pending,
             link_counters: BTreeMap::new(),
+            straggler_streak: 0,
+            spin_wait_streak: 0,
         }
     }
 
@@ -260,15 +270,7 @@ impl Model {
         };
 
         for state in &mut self.gpus {
-            state.medians = hints::compute_medians(
-                &state.history.sm_active,
-                &state.history.sm_occupancy,
-                &state.history.tensor_active,
-                &state.history.dram_active,
-                &state.history.nvlink_util,
-                &state.history.gpu_util,
-                &state.history.event_reasons,
-            );
+            state.medians = hints::compute_medians_from_history(&state.history);
 
             state.throttle_last_min = summarize_minute_reasons(&state.history.event_reasons);
             state.idle_5m = alerts::is_idle_for_five_minutes(&state.history.sm_active);
@@ -296,22 +298,65 @@ impl Model {
             state.hint = state.why.hint;
         }
 
-        let outlier_set = if matches!(
+        let profiling_off = matches!(
             dcgm,
             DcgmStatus::ProfilingPaused | DcgmStatus::ProfilingReleased
-        ) {
-            jobs::detect_outliers(&mut self.jobs, &HashMap::new())
+        );
+        let outlier_set = if profiling_off {
+            jobs::analyze_job_stragglers(&mut self.jobs, &HashMap::new())
         } else {
-            let sm_medians: HashMap<u32, f32> = self
+            let signals: HashMap<u32, GpuPeerSignal> = self
                 .gpus
                 .iter()
-                .filter_map(|g| g.medians.sm_active.map(|v| (g.index, v)))
+                .map(|g| {
+                    let throttle = if g.throttle_last_min.thermal || g.throttle_last_min.hw_slowdown
+                    {
+                        PeerThrottle::ThermalOrHw
+                    } else if g.medians.power_cap_flag {
+                        PeerThrottle::PowerCap
+                    } else {
+                        PeerThrottle::None
+                    };
+                    (
+                        g.index,
+                        GpuPeerSignal {
+                            sm_active: g.medians.sm_active,
+                            sm_clock_mhz: g.medians.sm_clock_mhz,
+                            throttle,
+                            has_link_errors: g.worst_link_error().is_some(),
+                            spin_waiting: g.hint.kind == HintKind::SpinWait,
+                        },
+                    )
+                })
                 .collect();
-            jobs::detect_outliers(&mut self.jobs, &sm_medians)
+            jobs::analyze_job_stragglers(&mut self.jobs, &signals)
         };
+
+        let straggler_gpus: HashSet<u32> = self
+            .jobs
+            .iter()
+            .flat_map(|j| j.stragglers.iter().map(|s| s.gpu_index))
+            .collect();
+
         for state in &mut self.gpus {
             state.is_outlier = outlier_set.contains(&state.index);
+            if profiling_off {
+                state.straggler_streak = 0;
+                state.spin_wait_streak = 0;
+            } else if !reconnecting {
+                state.straggler_streak = if straggler_gpus.contains(&state.index) {
+                    state.straggler_streak + 1
+                } else {
+                    0
+                };
+                state.spin_wait_streak = if state.hint.kind == HintKind::SpinWait {
+                    state.spin_wait_streak + 1
+                } else {
+                    0
+                };
+            }
         }
+        populate_peer_notes(&mut self.gpus, &self.jobs, profiling_off);
     }
 
     fn recompute_alerts(
@@ -346,7 +391,12 @@ impl Model {
             })
             .collect();
 
-        let tick_alerts = alerts::evaluate_tick_alerts(taken_at, &inputs, &self.idle_holds);
+        let mut tick_alerts = alerts::evaluate_tick_alerts(taken_at, &inputs, &self.idle_holds);
+        if !reconnecting {
+            let (stragglers, spin_waits) =
+                collect_sustained_workload_alerts(&self.gpus, &self.jobs);
+            alerts::append_workload_alerts(taken_at, &stragglers, &spin_waits, &mut tick_alerts);
+        }
         self.alerts = self.alert_tracker.update(taken_at, tick_alerts);
     }
 
@@ -631,6 +681,109 @@ fn summarize_minute_reasons(event_reasons: &Ring<Option<u64>>) -> ThrottleWindow
         thermal,
         hw_slowdown,
     }
+}
+
+fn populate_peer_notes(gpus: &mut [GpuState], jobs: &[Job], profiling_off: bool) {
+    for state in gpus {
+        state.why.peer_note = None;
+        state.why.peer_warn = false;
+        if profiling_off {
+            continue;
+        }
+        let Some(job) = jobs::job_for_gpu(jobs, state.index) else {
+            continue;
+        };
+        if let Some(own) = job.stragglers.iter().find(|s| s.gpu_index == state.index) {
+            state.why.peer_warn = true;
+            state.why.peer_note = Some(format!(
+                "Peers: \u{25c6} Straggler in {} \u{2014} {}.",
+                job.name,
+                own.summary_clause()
+            ));
+        } else if !job.gpus.is_empty() && job.spin_wait_gpus.len() == job.gpus.len() {
+            state.why.peer_warn = true;
+            state.why.peer_note = Some(if job.gpus.len() == 1 {
+                format!(
+                    "Peers: GPU {} in {} is spin-waiting \u{2014} likely blocked on another rank or remote node.",
+                    state.index, job.name
+                )
+            } else {
+                format!(
+                    "Peers: All {} local GPUs in {} are spin-waiting \u{2014} likely blocked on a remote node or stalled rank.",
+                    job.gpus.len(),
+                    job.name
+                )
+            });
+        } else if let Some(first) = job.stragglers.first() {
+            state.why.peer_warn = state.hint.kind == HintKind::SpinWait;
+            state.why.peer_note = Some(format!(
+                "Peers: Job {} has straggler GPU {} ({}).",
+                job.name,
+                first.gpu_index,
+                first.summary_clause()
+            ));
+        }
+    }
+}
+
+fn collect_sustained_workload_alerts(
+    gpus: &[GpuState],
+    jobs: &[Job],
+) -> (Vec<SustainedStraggler>, Vec<SustainedSpinWait>) {
+    let mut stragglers = Vec::new();
+    let mut spin_waits = Vec::new();
+    let mut job_gpus = HashSet::new();
+
+    for job in jobs {
+        for &g in &job.gpus {
+            job_gpus.insert(g);
+        }
+        for s in &job.stragglers {
+            let sustained = gpus
+                .iter()
+                .any(|g| g.index == s.gpu_index && g.straggler_streak >= STRAGGLER_HOLD_SAMPLES);
+            if sustained {
+                stragglers.push(SustainedStraggler {
+                    root_pid: job.root_pid,
+                    job_name: job.name.clone(),
+                    straggler: s.clone(),
+                });
+            }
+        }
+        if job.stragglers.is_empty() {
+            let spinning: Vec<u32> = job
+                .gpus
+                .iter()
+                .copied()
+                .filter(|&idx| {
+                    gpus.iter()
+                        .any(|g| g.index == idx && g.spin_wait_streak >= STRAGGLER_HOLD_SAMPLES)
+                })
+                .collect();
+            if !spinning.is_empty() {
+                spin_waits.push(SustainedSpinWait {
+                    root_pid: Some(job.root_pid),
+                    job_name: Some(job.name.clone()),
+                    gpus: spinning,
+                });
+            }
+        }
+    }
+
+    let ungrouped_spin: Vec<u32> = gpus
+        .iter()
+        .filter(|g| !job_gpus.contains(&g.index) && g.spin_wait_streak >= STRAGGLER_HOLD_SAMPLES)
+        .map(|g| g.index)
+        .collect();
+    if !ungrouped_spin.is_empty() {
+        spin_waits.push(SustainedSpinWait {
+            root_pid: None,
+            job_name: None,
+            gpus: ungrouped_spin,
+        });
+    }
+
+    (stragglers, spin_waits)
 }
 
 #[cfg(test)]
@@ -1140,5 +1293,181 @@ mod tests {
             },
         });
         assert!(!model.gpu(2).unwrap().is_outlier);
+    }
+
+    #[test]
+    fn straggler_pipeline_populates_peer_notes_and_sustained_alert() {
+        let mut model = Model::new();
+        let procs = vec![
+            ProcInfo {
+                pid: 100,
+                ppid: 1,
+                comm: "torchrun".to_owned(),
+                cmdline: Some("torchrun train.py".to_owned()),
+                ..ProcInfo::default()
+            },
+            ProcInfo {
+                pid: 101,
+                ppid: 100,
+                comm: "python".to_owned(),
+                local_rank: Some(0),
+                ..ProcInfo::default()
+            },
+            ProcInfo {
+                pid: 102,
+                ppid: 100,
+                comm: "python".to_owned(),
+                local_rank: Some(1),
+                ..ProcInfo::default()
+            },
+            ProcInfo {
+                pid: 103,
+                ppid: 100,
+                comm: "python".to_owned(),
+                local_rank: Some(2),
+                ..ProcInfo::default()
+            },
+        ];
+        let listed = ProcessList::Listed(vec![
+            GpuProcess {
+                pid: 101,
+                gpu_uuid: "GPU-0".to_owned(),
+                gpu_instance: None,
+                used_bytes: Some(10 * GIB),
+                share: None,
+            },
+            GpuProcess {
+                pid: 102,
+                gpu_uuid: "GPU-1".to_owned(),
+                gpu_instance: None,
+                used_bytes: Some(10 * GIB),
+                share: None,
+            },
+            GpuProcess {
+                pid: 103,
+                gpu_uuid: "GPU-2".to_owned(),
+                gpu_instance: None,
+                used_bytes: Some(10 * GIB),
+                share: None,
+            },
+        ]);
+
+        let g0 = base_gpu(0);
+        let g1 = base_gpu(1);
+        let mut g2 = base_gpu(2);
+        g2.prof.sm_active = Reading::Value(0.50);
+        g2.clocks.sm_mhz = Reading::Value(1400);
+        g2.clocks.event_reasons = Reading::Value(reasons::SW_POWER_CAP);
+
+        for sec in 0..30_u64 {
+            model.ingest(Snapshot {
+                taken_at: at_sec(sec),
+                dcgm: DcgmStatus::Connected,
+                hostname: "node-01".to_owned(),
+                gpus: vec![g0.clone(), g1.clone(), g2.clone()],
+                processes: listed.clone(),
+                host: HostSample {
+                    procs: procs.clone(),
+                    ..HostSample::default()
+                },
+            });
+            if sec == 28 {
+                assert!(
+                    !model.alerts().iter().any(|a| a.text.contains("straggler")),
+                    "must not fire straggler alert before 30 ticks"
+                );
+            }
+        }
+
+        assert!(
+            model
+                .alerts()
+                .iter()
+                .any(|a| a.text.contains("GPU2 straggler"))
+        );
+        let why2 = model.why(2).unwrap();
+        assert!(why2.peer_warn);
+        assert!(
+            why2.peer_note
+                .as_deref()
+                .is_some_and(|n| n.contains("Straggler"))
+        );
+        let why0 = model.why(0).unwrap();
+        assert!(
+            why0.peer_note
+                .as_deref()
+                .is_some_and(|n| n.contains("GPU 2"))
+        );
+    }
+
+    #[test]
+    fn spin_wait_pipeline_fires_grouped_and_ungrouped_barrier_alerts() {
+        // Sustained spin-wait on a 1-GPU job + an ungrouped GPU fires both spin-wait alert paths.
+        let mut spin_model = Model::new();
+        let spin_prof = Profiling {
+            sm_active: Reading::Value(0.12),
+            sm_occupancy: Reading::Value(0.03),
+            tensor: Reading::Value(0.0),
+            dram: Reading::Value(0.0),
+            fp32: Reading::Value(0.0),
+            ..Profiling::default()
+        };
+        let mut sg0 = base_gpu(0);
+        sg0.prof = spin_prof;
+        sg0.nvlink_tx_bytes_per_s = Reading::Value(0.0);
+        sg0.nvlink_rx_bytes_per_s = Reading::Value(0.0);
+        sg0.pcie_tx_bytes_per_s = Reading::Value(0.0);
+        sg0.pcie_rx_bytes_per_s = Reading::Value(0.0);
+        let mut sg1 = sg0.clone();
+        sg1.index = 1;
+        sg1.uuid = "GPU-1".to_owned();
+
+        let one_job_procs = vec![ProcInfo {
+            pid: 500,
+            ppid: 1,
+            comm: "python".to_owned(),
+            cmdline: Some("python worker.py".to_owned()),
+            ..ProcInfo::default()
+        }];
+        let one_job_listed = ProcessList::Listed(vec![GpuProcess {
+            pid: 500,
+            gpu_uuid: "GPU-0".to_owned(),
+            gpu_instance: None,
+            used_bytes: Some(10 * GIB),
+            share: None,
+        }]);
+        for sec in 0..30_u64 {
+            spin_model.ingest(Snapshot {
+                taken_at: at_sec(sec),
+                dcgm: DcgmStatus::Connected,
+                hostname: "node-02".to_owned(),
+                gpus: vec![sg0.clone(), sg1.clone()],
+                processes: one_job_listed.clone(),
+                host: HostSample {
+                    procs: one_job_procs.clone(),
+                    ..HostSample::default()
+                },
+            });
+        }
+        assert!(
+            spin_model
+                .why(0)
+                .unwrap()
+                .peer_note
+                .as_deref()
+                .is_some_and(|n| n.contains("GPU 0 in python worker.py is spin-waiting"))
+        );
+        assert!(
+            spin_model
+                .alerts()
+                .iter()
+                .any(|a| a.text.contains("GPU0 spin-wait") && a.text.contains("waiting on barrier"))
+        );
+        assert!(
+            spin_model
+                .alerts()
+                .iter()
+                .any(|a| a.text.contains("GPU1 spin-wait") && a.text.contains("barrier stall"))
+        );
     }
 }

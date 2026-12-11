@@ -25,8 +25,15 @@ const TABS: [(u8, &str, &str, ViewId); 4] = [
 /// Renders the centered minimum-size notice for terminals smaller than `40 × 10`.
 #[must_use]
 pub fn render_too_small(width: usize, height: usize, pal: &Palette) -> Vec<CellLine> {
+    let lead = if width >= 20 {
+        "smtop needs at least"
+    } else if width >= 12 {
+        "minimum size"
+    } else {
+        "min size"
+    };
     let messages = [
-        "smtop needs at least".to_owned(),
+        lead.to_owned(),
         "40 \u{d7} 10".to_owned(),
         format!("now {width} \u{d7} {height}"),
     ];
@@ -439,6 +446,23 @@ mod tests {
         assert!(text.contains("smtop needs at least"));
         assert!(text.contains("40 × 10"));
         assert!(text.contains("now 30 × 8"));
+
+        let narrow_15 = render_too_small(15, 4, &pal)
+            .iter()
+            .map(|l| fit_line_checked(l, 15).0.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!narrow_15.contains('\u{2026}'), "{narrow_15}");
+        assert!(narrow_15.contains("minimum size"), "{narrow_15}");
+        assert!(narrow_15.contains("40 × 10"), "{narrow_15}");
+        assert!(narrow_15.contains("now 15 × 4"), "{narrow_15}");
+
+        let narrow_10 = render_too_small(10, 4, &pal)
+            .iter()
+            .map(|l| fit_line_checked(l, 10).0.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(narrow_10.contains("min size"), "{narrow_10}");
     }
 
     #[test]

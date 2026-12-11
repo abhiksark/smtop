@@ -98,10 +98,16 @@ pub struct GpuHistory {
     pub pcie_tx_util: Ring<Option<f32>>,
     /// `PCIe` receive utilization (`pcie_rx / pcie_capacity`).
     pub pcie_rx_util: Ring<Option<f32>>,
+    /// `PCIe` bidirectional max utilization (`max(pcie_tx, pcie_rx) / pcie_capacity`).
+    pub pcie_util: Ring<Option<f32>>,
+    /// Maximum non-tensor floating-point pipe active ratio (`max(fp16, fp32, fp64)`).
+    pub fp_pipe_active: Ring<Option<f32>>,
     /// Power fraction (`power_w / power_limit_w`).
     pub power_util: Ring<Option<f32>>,
     /// Coarse `GPU` utilization (`DCGM` field 203).
     pub gpu_util: Ring<Option<f32>>,
+    /// `SM` clock frequency in megahertz.
+    pub sm_clock_mhz: Ring<Option<u32>>,
     /// Raw `NVLink` transmit throughput in bytes per second.
     pub nvlink_tx_bytes_per_s: Ring<Option<f64>>,
     /// Raw `NVLink` receive throughput in bytes per second.
@@ -144,8 +150,11 @@ impl GpuHistory {
         self.nvlink_rx_util.push(None);
         self.pcie_tx_util.push(None);
         self.pcie_rx_util.push(None);
+        self.pcie_util.push(None);
+        self.fp_pipe_active.push(None);
         self.power_util.push(None);
         self.gpu_util.push(None);
+        self.sm_clock_mhz.push(None);
         self.nvlink_tx_bytes_per_s.push(None);
         self.nvlink_rx_bytes_per_s.push(None);
         self.pcie_tx_bytes_per_s.push(None);
@@ -164,6 +173,16 @@ impl GpuHistory {
         self.tensor_active.push(gpu.prof.tensor.value());
         self.dram_active.push(gpu.prof.dram.value());
         self.gpu_util.push(gpu.gpu_util.value());
+        self.sm_clock_mhz.push(gpu.clocks.sm_mhz.value());
+        let fp_max = [
+            gpu.prof.fp16.value(),
+            gpu.prof.fp32.value(),
+            gpu.prof.fp64.value(),
+        ]
+        .into_iter()
+        .flatten()
+        .reduce(f32::max);
+        self.fp_pipe_active.push(fp_max);
 
         let nv_tx = gpu.nvlink_tx_bytes_per_s.value();
         let nv_rx = gpu.nvlink_rx_bytes_per_s.value();
@@ -188,6 +207,13 @@ impl GpuHistory {
         let pcie_cap = caps.pcie_capacity_bytes_per_s.filter(|&c| c > 0.0);
         self.pcie_tx_util.push(ratio_f64_to_f32(pcie_tx, pcie_cap));
         self.pcie_rx_util.push(ratio_f64_to_f32(pcie_rx, pcie_cap));
+        let pcie_max = match (pcie_tx, pcie_rx) {
+            (Some(t), Some(r)) => Some(t.max(r)),
+            (Some(t), None) => Some(t),
+            (None, Some(r)) => Some(r),
+            (None, None) => None,
+        };
+        self.pcie_util.push(ratio_f64_to_f32(pcie_max, pcie_cap));
 
         let pwr = gpu.power_w.value();
         let lim = gpu.power_limit_w.value().filter(|&l| l > 0.0);

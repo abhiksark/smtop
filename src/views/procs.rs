@@ -652,6 +652,8 @@ mod tests {
             ranks: vec![make_rank(4001, 0), make_rank(4002, 1)],
             workers: WorkerSummary::default(),
             outlier_gpus: Vec::new(),
+            stragglers: Vec::new(),
+            spin_wait_gpus: Vec::new(),
         };
 
         let mut rows = Vec::new();

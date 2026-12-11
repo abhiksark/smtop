@@ -65,8 +65,13 @@ const LAUNCHER_VALUE_FLAGS: &[&str] = &[
     "--log-dir",
     "--num_gpus",
     "--num_nodes",
+    "--num_processes",
+    "--num-processes",
+    "--num_machines",
+    "--num-machines",
     "--hostfile",
     "--config_file",
+    "--config-file",
     "-p",
 ];
 
@@ -288,7 +293,12 @@ fn partition_by_root(
     }
 
     let qualifies = |pid: u32| -> bool {
-        gpu_pids.contains(&pid) || descendant_counts.get(&pid).copied().unwrap_or(0) >= 2
+        gpu_pids.contains(&pid)
+            || descendant_counts.get(&pid).copied().unwrap_or(0) >= 2
+            || proc_by_pid
+                .get(&pid)
+                .copied()
+                .is_some_and(is_launcher_process)
     };
 
     let mut members_by_root: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -467,53 +477,47 @@ fn is_known_launcher(name: &str) -> bool {
     )
 }
 
-fn shorten_job_name(root_proc: Option<&ProcInfo>, root_pid: u32) -> String {
-    let Some(proc_info) = root_proc else {
-        return format!("pid {root_pid}");
-    };
+enum ParsedProg<'a> {
+    Launcher(&'a str, &'a [&'a str]),
+    PythonModule(&'a str, &'a str),
+    Other(&'a str, &'a [&'a str]),
+}
 
-    let tokens: Vec<&str> = proc_info
-        .cmdline
-        .as_deref()
+fn split_cmdline_tokens(cmdline: Option<&str>) -> Vec<&str> {
+    cmdline
         .map(|s| {
             s.split([' ', '\t', '\0'])
                 .filter(|tok| !tok.is_empty())
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
 
-    if tokens.is_empty() {
-        let comm = proc_info.comm.trim();
-        return if comm.is_empty() {
-            format!("pid {root_pid}")
-        } else {
-            comm.to_owned()
-        };
+fn parse_prog<'a>(tokens: &'a [&'a str]) -> ParsedProg<'a> {
+    let prog = basename(tokens[0]);
+    if is_known_launcher(prog) {
+        return ParsedProg::Launcher(prog, tokens.get(1..).unwrap_or(&[]));
     }
 
-    let mut prog = basename(tokens[0]);
     let mut idx = 1usize;
-
     if is_python_interpreter(prog) {
         while idx < tokens.len() {
             let tok = tokens[idx];
             if tok == "-m" {
                 if let Some(&module) = tokens.get(idx + 1) {
+                    let rest = tokens.get(idx + 2..).unwrap_or(&[]);
                     if module == "torch.distributed.run" || module.ends_with(".torchrun") {
-                        prog = "torchrun";
-                        idx += 2;
-                        break;
+                        return ParsedProg::Launcher("torchrun", rest);
                     } else if module.starts_with("vllm") {
-                        prog = "vllm";
-                        idx += 2;
-                        break;
+                        return ParsedProg::Launcher("vllm", rest);
                     } else if module.starts_with("sglang") {
-                        prog = "sglang";
-                        idx += 2;
-                        break;
+                        return ParsedProg::Launcher("sglang", rest);
+                    } else if module.starts_with("deepspeed") {
+                        return ParsedProg::Launcher("deepspeed", rest);
+                    } else if module.starts_with("accelerate") {
+                        return ParsedProg::Launcher("accelerate", rest);
                     }
-                    let short_mod = module.rsplit('.').next().unwrap_or(module);
-                    return format!("{prog} -m {short_mod}");
+                    return ParsedProg::PythonModule(prog, module);
                 }
                 break;
             }
@@ -527,17 +531,44 @@ fn shorten_job_name(root_proc: Option<&ProcInfo>, root_pid: u32) -> String {
             }
             let cand = basename(tok);
             if is_known_launcher(cand) {
-                prog = cand;
-                idx += 1;
+                return ParsedProg::Launcher(cand, tokens.get(idx + 1..).unwrap_or(&[]));
             }
             break;
         }
     }
 
-    let rest = if idx <= tokens.len() {
-        &tokens[idx..]
-    } else {
-        &[]
+    ParsedProg::Other(prog, tokens.get(idx..).unwrap_or(&[]))
+}
+
+fn is_launcher_process(proc_info: &ProcInfo) -> bool {
+    if is_known_launcher(proc_info.comm.trim()) {
+        return true;
+    }
+    let tokens = split_cmdline_tokens(proc_info.cmdline.as_deref());
+    !tokens.is_empty() && matches!(parse_prog(&tokens), ParsedProg::Launcher(..))
+}
+
+fn shorten_job_name(root_proc: Option<&ProcInfo>, root_pid: u32) -> String {
+    let Some(proc_info) = root_proc else {
+        return format!("pid {root_pid}");
+    };
+
+    let tokens = split_cmdline_tokens(proc_info.cmdline.as_deref());
+    if tokens.is_empty() {
+        let comm = proc_info.comm.trim();
+        return if comm.is_empty() {
+            format!("pid {root_pid}")
+        } else {
+            comm.to_owned()
+        };
+    }
+
+    let (prog, rest) = match parse_prog(&tokens) {
+        ParsedProg::Launcher(prog, rest) | ParsedProg::Other(prog, rest) => (prog, rest),
+        ParsedProg::PythonModule(prog, module) => {
+            let short_mod = module.rsplit('.').next().unwrap_or(module);
+            return format!("{prog} -m {short_mod}");
+        }
     };
 
     match prog {
@@ -566,6 +597,10 @@ fn shorten_launcher(prog: &str, rest: &[&str]) -> String {
     let mut i = 0usize;
     while i < rest.len() {
         let tok = rest[i];
+        if i == 0 && prog == "accelerate" && tok == "launch" {
+            i += 1;
+            continue;
+        }
         if tok == "-m" {
             if let Some(&module) = rest.get(i + 1) {
                 let short_mod = module.rsplit('.').next().unwrap_or(module);
@@ -1229,5 +1264,79 @@ mod tests {
         assert_eq!(format_gpu_list(&[6, 7]), "6-7");
         assert_eq!(format_gpu_list(&[0, 1, 2, 3]), "0-3");
         assert_eq!(format_gpu_list(&[0, 1, 4, 6, 7, 8]), "0-1,4,6-8");
+    }
+
+    #[test]
+    fn single_gpu_launcher_parent_qualifies_as_job_root() {
+        let p =
+            |pid, ppid, comm, cmd: Option<&str>| proc_entry(pid, ppid, comm, cmd, None, 0.5, None);
+        let gpus = make_gpus(4);
+        let host_procs = vec![
+            p(10, 1, "slurmstepd", Some("slurmstepd: [1001.batch]")),
+            p(
+                500,
+                10,
+                "python",
+                Some(
+                    "/opt/venv/bin/python /opt/venv/bin/vllm serve /models/qwen3-8b --tp 1 --port 8001",
+                ),
+            ),
+            p(501, 500, "VLLM::EngineCor", Some("VLLM::EngineCore")),
+            p(20, 1, "slurmstepd", Some("slurmstepd: [1002.batch]")),
+            p(
+                600,
+                20,
+                "python",
+                Some(
+                    "python -m sglang.launch_server --model-path /models/llama-3.1-8b --tp-size 1 --port 8002",
+                ),
+            ),
+            p(601, 600, "sglang::schedul", Some("sglang::scheduler")),
+            p(700, 1, "vllm", None),
+            p(701, 700, "VLLM::EngineCor", None),
+            p(
+                800,
+                1,
+                "python3",
+                Some("python3 -m accelerate.commands.launch launch --num_processes 1 finetune.py"),
+            ),
+            p(
+                801,
+                800,
+                "python3",
+                Some("python3 -m deepspeed.launcher.runner --num_gpus 1 finetune.py"),
+            ),
+        ];
+        let gpu_procs: Vec<GpuProcess> = [501_u32, 601, 701, 801]
+            .into_iter()
+            .enumerate()
+            .map(|(i, pid)| GpuProcess {
+                pid,
+                gpu_uuid: format!("GPU-{i}"),
+                gpu_instance: None,
+                used_bytes: Some(40 << 30),
+                share: Some(0.5),
+            })
+            .collect();
+
+        let jobs = group_jobs(&gpus, &ProcessList::Listed(gpu_procs), &host_procs);
+        assert_eq!(jobs.len(), 4);
+        assert_eq!(jobs[0].root_pid, 500);
+        assert!(!jobs[0].root_holds_gpu);
+        assert_eq!(jobs[0].name, "vllm serve qwen3-8b");
+        assert_eq!(jobs[0].ranks.len(), 1);
+        assert_eq!(jobs[0].ranks[0].pid, 501);
+
+        assert_eq!(jobs[1].root_pid, 600);
+        assert!(!jobs[1].root_holds_gpu);
+        assert_eq!(jobs[1].name, "sglang llama-3.1-8b");
+        assert_eq!(jobs[1].ranks.len(), 1);
+        assert_eq!(jobs[1].ranks[0].pid, 601);
+
+        assert_eq!(jobs[2].root_pid, 700);
+        assert_eq!(jobs[2].name, "vllm");
+
+        assert_eq!(jobs[3].root_pid, 800);
+        assert_eq!(jobs[3].name, "accelerate finetune.py");
     }
 }

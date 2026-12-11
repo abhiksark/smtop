@@ -4,6 +4,13 @@
 
 # smtop
 
+[![CI](https://img.shields.io/github/actions/workflow/status/abhiksark/smtop/ci.yml?branch=main&label=CI)](https://github.com/abhiksark/smtop/actions/workflows/ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/smtop?include_prereleases)](https://crates.io/crates/smtop)
+[![Release](https://img.shields.io/github/v/release/abhiksark/smtop?include_prereleases&label=release)](https://github.com/abhiksark/smtop/releases)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![MSRV: 1.88+](https://img.shields.io/badge/MSRV-1.88%2B-orange)](https://www.rust-lang.org)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/abhiksark/smtop/badge)](https://scorecard.dev/viewer/?uri=github.com/abhiksark/smtop)
+
 A terminal monitor for NVIDIA datacenter GPUs (A100, H100, B200) that shows how much of each chip is doing work, not only whether it is busy.
 
 ![smtop Overview showing activity, bandwidth, and memory across eight simulated H100 GPUs, with alerts and history for a training job](docs/screenshots/overview.png)
@@ -82,13 +89,39 @@ If you run `smtop doctor` to report a problem, check the output before sharing i
 
 ## Install
 
-Each release on [GitHub Releases](https://github.com/abhiksark/smtop/releases) provides an archive named `smtop-<tag>-x86_64-unknown-linux-gnu.tar.gz`, where `<tag>` is the release tag, for example `v0.1.0-alpha.1`.
+### Crates.io
+
+Install globally with Cargo (or download the prebuilt release binary with [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall)):
+
+```sh
+cargo install --locked smtop
+# Or without compiling from source:
+cargo binstall smtop
+```
+
+While smtop is in alpha prereleases (before `0.1.0`), Cargo requires an explicit prerelease version:
+
+```sh
+cargo install --locked smtop --version 0.1.0-alpha.3
+cargo binstall smtop@0.1.0-alpha.3
+```
+
+### From Git
+
+Build and install the latest `main` (or a release tag) directly from GitHub:
+
+```sh
+cargo install --locked --git https://github.com/abhiksark/smtop
+```
+
+### Prebuilt binary (GitHub Releases)
+
+Each release on [GitHub Releases](https://github.com/abhiksark/smtop/releases) provides an archive named `smtop-<tag>-x86_64-unknown-linux-gnu.tar.gz`, where `<tag>` is the release tag, for example `v0.1.0-alpha.3`.
 
 1. Download the archive and its `.sha256` file from the latest release.
 2. Verify the archive: `sha256sum -c smtop-<tag>-x86_64-unknown-linux-gnu.tar.gz.sha256`
 3. Unpack it: `tar xzf smtop-<tag>-x86_64-unknown-linux-gnu.tar.gz`
-4. Enter its directory: `cd smtop-<tag>-x86_64-unknown-linux-gnu`
-5. Run `./smtop` on a GPU node, `./smtop --demo` without a GPU, or `./smtop doctor` for a node report.
+4. Install it on your `PATH` (for example `install -Dm755 smtop-<tag>-x86_64-unknown-linux-gnu/smtop ~/.local/bin/smtop`), or run `./smtop-<tag>-x86_64-unknown-linux-gnu/smtop` directly.
 
 ## Screenshots
 

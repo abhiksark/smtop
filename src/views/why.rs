@@ -109,6 +109,14 @@ pub(crate) fn render_why(
         push_paragraph(&mut lines, &report.because, iw, bright_style);
         let evidence_txt = format_evidence_line(report, ctx.model.has_nvlink());
         push_paragraph(&mut lines, &evidence_txt, iw, text_style);
+        if let Some(peer_note) = &report.peer_note {
+            let peer_style = if report.peer_warn {
+                Style::new().fg(pal.warn)
+            } else {
+                text_style
+            };
+            push_paragraph(&mut lines, peer_note, iw, peer_style);
+        }
         push_paragraph(
             &mut lines,
             "Taken from the median of the last 10 s, so it does not flicker.",
@@ -171,4 +179,102 @@ pub(crate) fn render_why(
         body_height,
         opts,
     )
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use std::time::{Duration, SystemTime};
+
+    use super::*;
+    use crate::model::Model;
+    use crate::snapshot::{
+        DcgmStatus, GpuProcess, GpuSample, HostSample, ProcInfo, ProcessList, Profiling, Reading,
+        Snapshot,
+    };
+    use crate::views::ViewState;
+
+    #[test]
+    fn render_why_displays_peer_straggler_and_spin_wait_context() {
+        let mut model = Model::new();
+        let spin_prof = Profiling {
+            sm_active: Reading::Value(0.12),
+            sm_occupancy: Reading::Value(0.03),
+            tensor: Reading::Value(0.0),
+            dram: Reading::Value(0.0),
+            fp32: Reading::Value(0.0),
+            ..Profiling::default()
+        };
+        let gpus: Vec<GpuSample> = (0..3_u32)
+            .map(|i| GpuSample {
+                index: i,
+                uuid: format!("GPU-{i}"),
+                name: "NVIDIA H100 80GB HBM3".to_owned(),
+                nvml_visible: true,
+                prof: spin_prof,
+                pcie_tx_bytes_per_s: Reading::Value(0.0),
+                pcie_rx_bytes_per_s: Reading::Value(0.0),
+                ..GpuSample::default()
+            })
+            .collect();
+        let procs = vec![
+            ProcInfo {
+                pid: 10,
+                ppid: 1,
+                comm: "torchrun".to_owned(),
+                cmdline: Some("torchrun train.py".to_owned()),
+                ..ProcInfo::default()
+            },
+            ProcInfo {
+                pid: 11,
+                ppid: 10,
+                comm: "python".to_owned(),
+                ..ProcInfo::default()
+            },
+            ProcInfo {
+                pid: 12,
+                ppid: 10,
+                comm: "python".to_owned(),
+                ..ProcInfo::default()
+            },
+            ProcInfo {
+                pid: 13,
+                ppid: 10,
+                comm: "python".to_owned(),
+                ..ProcInfo::default()
+            },
+        ];
+        let listed = ProcessList::Listed(
+            (0..3_u32)
+                .map(|i| GpuProcess {
+                    pid: 11 + i,
+                    gpu_uuid: format!("GPU-{i}"),
+                    gpu_instance: None,
+                    used_bytes: Some(10 << 30),
+                    share: None,
+                })
+                .collect(),
+        );
+        model.ingest(Snapshot {
+            taken_at: SystemTime::UNIX_EPOCH + Duration::from_secs(10),
+            dcgm: DcgmStatus::Connected,
+            hostname: "node-01".to_owned(),
+            gpus,
+            processes: listed,
+            host: HostSample {
+                procs,
+                ..HostSample::default()
+            },
+        });
+
+        let st = ViewState::default();
+        let mut ctx = RenderCtx::new(&model, &st);
+        let rendered = render_why(&mut ctx, 110, 28)
+            .iter()
+            .map(CellLine::plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("spin-wait"), "{rendered}");
+        assert!(rendered.contains("Peers:"), "{rendered}");
+    }
 }

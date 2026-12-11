@@ -635,6 +635,34 @@ fn format_mig_jobs_summary(mig_jobs: &[&Job], jiw: usize, dim_style: Style) -> C
     )])
 }
 
+fn format_job_diagnostic_line(job: &Job) -> Option<String> {
+    if let Some(first) = job.stragglers.first() {
+        if job.stragglers.len() == 1 {
+            let rk = first
+                .local_rank
+                .map_or_else(String::new, |r| format!(" (rank {r})"));
+            return Some(format!(
+                " \u{25c6} GPU{}{rk} straggler \u{b7} {}",
+                first.gpu_index,
+                first.summary_clause()
+            ));
+        }
+        let ids: Vec<u32> = job.stragglers.iter().map(|s| s.gpu_index).collect();
+        return Some(format!(
+            " \u{25c6} GPU{} stragglers \u{b7} {}",
+            format_gpu_list(&ids),
+            first.summary_clause()
+        ));
+    }
+    if !job.gpus.is_empty() && job.spin_wait_gpus.len() == job.gpus.len() {
+        return Some(format!(
+            " \u{25b2} spin-wait on GPU {} \u{b7} waiting on barrier",
+            format_gpu_list(&job.gpus)
+        ));
+    }
+    None
+}
+
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn build_jobs_panel_lines(ctx: &RenderCtx<'_>, jiw: usize) -> Vec<CellLine> {
     let pal = ctx.palette;
@@ -684,48 +712,80 @@ fn build_jobs_panel_lines(ctx: &RenderCtx<'_>, jiw: usize) -> Vec<CellLine> {
                 dim_style,
             )]));
         }
-        if mig_jobs.is_empty() {
+        let diag = format_job_diagnostic_line(j);
+        if let Some(diag_txt) = &diag
+            && (mig_jobs.is_empty() || job_lines.len() < 3)
+        {
+            job_lines.push(CellLine::new(vec![exact_span(diag_txt, jiw, warn_style)]));
+        }
+        if !mig_jobs.is_empty() && job_lines.len() < 4 {
+            job_lines.push(format_mig_jobs_summary(&mig_jobs, jiw, dim_style));
+        } else if diag.is_none() && mig_jobs.is_empty() {
             job_lines.push(CellLine::new(vec![exact_span(
                 " press 4 to see each rank",
                 jiw,
                 dim_style,
             )]));
-        } else {
-            job_lines.push(format_mig_jobs_summary(&mig_jobs, jiw, dim_style));
         }
     } else {
-        let reserve_mig = usize::from(!mig_jobs.is_empty() && !main_jobs.is_empty());
-        let limit = 4_usize.saturating_sub(reserve_mig);
-        for (idx, j) in main_jobs.iter().take(limit).enumerate() {
-            let is_sel = j.gpus.contains(&ctx.selected_gpu);
-            let all_idle = !j.gpus.is_empty()
-                && j.gpus
-                    .iter()
-                    .all(|&g| ctx.model.gpu(g).is_some_and(|gs| gs.idle_5m));
-            let st = if all_idle {
-                warn_style
-            } else if is_sel && idx == 0 {
-                bright_bold
-            } else {
-                text_style
-            };
-            let idle_tag = if all_idle { " \u{b7} idle" } else { "" };
-            job_lines.push(CellLine::new(vec![exact_span(
-                &format!(
-                    " {} \u{b7} GPU {}{idle_tag}",
-                    j.label,
-                    format_gpu_list(&j.gpus)
-                ),
-                jiw,
-                st,
-            )]));
-        }
-        if !mig_jobs.is_empty() && job_lines.len() < 4 {
-            job_lines.push(format_mig_jobs_summary(&mig_jobs, jiw, dim_style));
-        }
+        append_multi_job_lines(ctx, &main_jobs, &mig_jobs, jiw, &mut job_lines);
     }
     job_lines.truncate(4);
     job_lines
+}
+
+fn append_multi_job_lines(
+    ctx: &RenderCtx<'_>,
+    main_jobs: &[&Job],
+    mig_jobs: &[&Job],
+    jiw: usize,
+    job_lines: &mut Vec<CellLine>,
+) {
+    let pal = ctx.palette;
+    let text_style = Style::new().fg(pal.text);
+    let dim_style = Style::new().fg(pal.dim);
+    let bright_bold = Style::new().fg(pal.bright).add_modifier(Modifier::BOLD);
+    let warn_style = Style::new().fg(pal.warn);
+
+    let reserve_mig = usize::from(!mig_jobs.is_empty() && !main_jobs.is_empty());
+    let limit = 4_usize.saturating_sub(reserve_mig);
+    for (idx, j) in main_jobs.iter().take(limit).enumerate() {
+        let is_sel = j.gpus.contains(&ctx.selected_gpu);
+        let all_idle = !j.gpus.is_empty()
+            && j.gpus
+                .iter()
+                .all(|&g| ctx.model.gpu(g).is_some_and(|gs| gs.idle_5m));
+        let has_straggler = !j.stragglers.is_empty();
+        let all_spin = !j.gpus.is_empty() && j.spin_wait_gpus.len() == j.gpus.len();
+        let st = if all_idle || has_straggler || all_spin {
+            warn_style
+        } else if is_sel && idx == 0 {
+            bright_bold
+        } else {
+            text_style
+        };
+        let status_tag = if all_idle {
+            " \u{b7} idle"
+        } else if has_straggler {
+            " \u{b7} \u{25c6} straggler"
+        } else if all_spin {
+            " \u{b7} spin-wait"
+        } else {
+            ""
+        };
+        job_lines.push(CellLine::new(vec![exact_span(
+            &format!(
+                " {} \u{b7} GPU {}{status_tag}",
+                j.label,
+                format_gpu_list(&j.gpus)
+            ),
+            jiw,
+            st,
+        )]));
+    }
+    if !mig_jobs.is_empty() && job_lines.len() < 4 {
+        job_lines.push(format_mig_jobs_summary(mig_jobs, jiw, dim_style));
+    }
 }
 
 fn render_host_jobs_panels(ctx: &mut RenderCtx<'_>, width: usize) -> Vec<CellLine> {
@@ -975,5 +1035,92 @@ mod tests {
 
         let partial = vec![nic(Some(400.0)), nic(None)];
         assert_eq!(format_nic_meta(&partial, 20), " \u{b7} 2 NICs");
+    }
+
+    #[test]
+    fn jobs_panel_surfaces_straggler_cause_and_spin_wait_barrier_summary() {
+        use std::time::{Duration, SystemTime};
+
+        use crate::model::Model;
+        use crate::snapshot::{
+            Clocks, DcgmStatus, GpuProcess, GpuSample, HostSample, ProcInfo, ProcessList,
+            Profiling, Reading, Snapshot, reasons,
+        };
+        use crate::views::ViewState;
+
+        let mut model = Model::new();
+        let gpus: Vec<GpuSample> = (0..4_u32)
+            .map(|i| GpuSample {
+                index: i,
+                uuid: format!("GPU-{i}"),
+                name: "NVIDIA H100 80GB HBM3".to_owned(),
+                nvml_visible: true,
+                prof: Profiling {
+                    sm_active: Reading::Value(if i == 2 { 0.50 } else { 0.86 }),
+                    tensor: Reading::Value(if i == 2 { 0.35 } else { 0.70 }),
+                    dram: Reading::Value(0.45),
+                    ..Profiling::default()
+                },
+                clocks: Clocks {
+                    sm_mhz: Reading::Value(if i == 2 { 1410 } else { 1980 }),
+                    sm_max_mhz: Reading::Value(1980),
+                    mem_max_mhz: Reading::Value(2619),
+                    event_reasons: Reading::Value(if i == 2 { reasons::SW_POWER_CAP } else { 0 }),
+                },
+                ..GpuSample::default()
+            })
+            .collect();
+        let mut procs = vec![ProcInfo {
+            pid: 50,
+            ppid: 1,
+            comm: "torchrun".to_owned(),
+            cmdline: Some("torchrun train.py".to_owned()),
+            ..ProcInfo::default()
+        }];
+        let mut gpu_procs = Vec::new();
+        for i in 0..4_u32 {
+            procs.push(ProcInfo {
+                pid: 51 + i,
+                ppid: 50,
+                comm: "python".to_owned(),
+                local_rank: Some(i),
+                ..ProcInfo::default()
+            });
+            gpu_procs.push(GpuProcess {
+                pid: 51 + i,
+                gpu_uuid: format!("GPU-{i}"),
+                gpu_instance: None,
+                used_bytes: Some(20 << 30),
+                share: None,
+            });
+        }
+        model.ingest(Snapshot {
+            taken_at: SystemTime::UNIX_EPOCH + Duration::from_secs(1),
+            dcgm: DcgmStatus::Connected,
+            hostname: "node-01".to_owned(),
+            gpus,
+            processes: ProcessList::Listed(gpu_procs),
+            host: HostSample {
+                procs,
+                ..HostSample::default()
+            },
+        });
+
+        let st = ViewState::default();
+        let ctx = RenderCtx::new(&model, &st);
+        let txt = build_jobs_panel_lines(&ctx, 72)
+            .iter()
+            .map(CellLine::plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(txt.contains("GPU2") && txt.contains("straggler"), "{txt}");
+        assert!(txt.contains("power cap"), "{txt}");
+
+        // Also check spin-wait diagnostic helper directly.
+        let mut spin_job = model.jobs()[0].clone();
+        spin_job.stragglers.clear();
+        spin_job.spin_wait_gpus = spin_job.gpus.clone();
+        let spin_diag = format_job_diagnostic_line(&spin_job).unwrap();
+        assert!(spin_diag.contains("spin-wait on GPU 0-3"), "{spin_diag}");
     }
 }

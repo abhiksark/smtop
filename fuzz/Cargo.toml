@@ -1,0 +1,40 @@
+# fuzz/Cargo.toml
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 The smtop authors
+
+[package]
+name = "smtop-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+smtop = { path = ".." }
+
+[workspace]
+
+[[bin]]
+name = "doctor_probe"
+path = "fuzz_targets/doctor_probe.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "host_and_tzif"
+path = "fuzz_targets/host_and_tzif.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "layout_and_views"
+path = "fuzz_targets/layout_and_views.rs"
+test = false
+doc = false
+bench = false

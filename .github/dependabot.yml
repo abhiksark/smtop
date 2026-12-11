@@ -15,6 +15,10 @@ updates:
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
       - dependency-name: signal-hook
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
+  - package-ecosystem: cargo
+    directory: /fuzz
+    schedule:
+      interval: weekly
   - package-ecosystem: github-actions
     directory: /
     schedule:

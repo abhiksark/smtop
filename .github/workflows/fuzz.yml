@@ -1,0 +1,49 @@
+# .github/workflows/fuzz.yml
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 The smtop authors
+
+name: fuzz
+
+on:
+  pull_request:
+    paths:
+      - "fuzz/**"
+      - "src/**"
+      - ".github/workflows/fuzz.yml"
+  schedule:
+    - cron: "47 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: nightly-2026-12-08
+
+jobs:
+  fuzz:
+    name: fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - doctor_probe
+          - host_and_tzif
+          - layout_and_views
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: nightly-2026-12-08
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        with:
+          tool: cargo-fuzz
+      - name: Run fuzz smoke test
+        run: cargo fuzz run "${{ matrix.target }}" -- -max_total_time=15

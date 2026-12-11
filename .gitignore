@@ -6,3 +6,8 @@
 .entire/
 .claude/settings.local.json
 docs/
+.env
+.env.*
+/fuzz/artifacts
+/fuzz/corpus
+/fuzz/target

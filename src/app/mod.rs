@@ -9,7 +9,7 @@ pub mod controller;
 pub mod sampler;
 pub mod terminal;
 
-use std::io;
+use std::io::{self, IsTerminal};
 use std::time::Duration;
 
 use crate::cli::Cli;
@@ -75,14 +75,27 @@ where
     }
 }
 
+/// Verifies that both `stdin` and `stdout` are attached to an interactive terminal before
+/// initializing `DCGM` watches or entering raw mode.
+fn ensure_interactive_terminal(stdin_is_tty: bool, stdout_is_tty: bool) -> io::Result<()> {
+    if stdin_is_tty && stdout_is_tty {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "interactive terminal required (for example: ssh -t <node> smtop or srun --pty smtop)",
+        ))
+    }
+}
+
 /// Runs the interactive `crossterm` + `ratatui` monitor for `cli`.
 ///
 /// # Errors
 ///
 /// Returns [`AppError::Source`] on startup `DCGM` failure (before entering raw mode),
-/// or [`AppError::Io`] on terminal `I/O` errors.
+/// or [`AppError::Io`] when invoked without an interactive terminal or on terminal `I/O` errors.
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub fn run_tui(cli: &Cli) -> Result<(), AppError> {
+    ensure_interactive_terminal(io::stdin().is_terminal(), io::stdout().is_terminal())?;
     let (app, source) = prepare_session(cli)?;
     terminal::run_crossterm_session(app, source, Duration::from_secs_f64(cli.interval))?;
     Ok(())
@@ -162,6 +175,20 @@ mod tests {
         });
         let (live_app, _) = ok_live.expect("injected live source succeeds");
         assert_eq!(live_app.live_model().tick_count(), 0);
+    }
+
+    #[test]
+    fn ensure_interactive_terminal_rejects_non_tty_stdin_or_stdout() {
+        assert!(ensure_interactive_terminal(true, true).is_ok());
+        for (stdin_tty, stdout_tty) in [(false, true), (true, false), (false, false)] {
+            let err = ensure_interactive_terminal(stdin_tty, stdout_tty)
+                .expect_err("non-TTY stream must fail before DCGM startup");
+            assert!(
+                err.to_string().contains("interactive terminal required"),
+                "{err}"
+            );
+            assert!(err.to_string().contains("ssh -t"), "{err}");
+        }
     }
 
     #[test]

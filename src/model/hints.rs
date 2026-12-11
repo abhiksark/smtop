@@ -28,6 +28,8 @@ pub enum HintTone {
 pub enum HintKind {
     /// Clocks are throttled by the software power limit.
     PowerCap,
+    /// Thermal or hardware slowdown (`SW_THERMAL`, `HW_THERMAL`, `HW_SLOWDOWN`, `HW_POWER_BRAKE`) is active.
+    ThermalSlowdown,
     /// `GPU` is idle while holding a process (or processes are hidden).
     Idle,
     /// `GPU` is idle with no compute processes attached.
@@ -55,6 +57,7 @@ impl HintKind {
     pub const fn label(self) -> &'static str {
         match self {
             Self::PowerCap => "power cap",
+            Self::ThermalSlowdown => "thermal / HW",
             Self::Idle => "idle",
             Self::Free => "free",
             Self::ComputeOk => "compute \u{2713}",
@@ -73,6 +76,7 @@ impl HintKind {
         match self {
             Self::ComputeOk => HintTone::Ok,
             Self::PowerCap
+            | Self::ThermalSlowdown
             | Self::Idle
             | Self::HbmBound
             | Self::CommBound
@@ -130,6 +134,8 @@ pub struct HintMedians {
     pub nvlink_util: Option<f32>,
     /// Median `PCIe` utilization (`max(tx, rx) / capacity`) in the last 10 ticks.
     pub pcie_util: Option<f32>,
+    /// Median raw `PCIe` directional throughput (`max(tx, rx)`) in bytes per second.
+    pub pcie_bytes_per_s: Option<f64>,
     /// Median maximum non-tensor `FP` pipe active ratio (`max(fp16, fp32, fp64)`) in the last 10 ticks.
     pub fp_pipe_active: Option<f32>,
     /// Median integer pipe active ratio in the last 10 ticks.
@@ -241,9 +247,16 @@ where
 
 /// Computes 10-sample medians from recent per-`GPU` history rings.
 #[must_use]
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub fn compute_medians_from_history(history: &GpuHistory) -> HintMedians {
-    let mut m = compute_medians(
+    compute_medians_from_history_window(history, MEDIAN_WINDOW)
+}
+
+/// Computes medians from up to `window` recent samples of per-`GPU` history rings.
+#[must_use]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub fn compute_medians_from_history_window(history: &GpuHistory, window: usize) -> HintMedians {
+    let win = window.max(1);
+    let mut m = compute_medians_window(
         &history.sm_active,
         &history.sm_occupancy,
         &history.tensor_active,
@@ -251,16 +264,28 @@ pub fn compute_medians_from_history(history: &GpuHistory) -> HintMedians {
         &history.nvlink_util,
         &history.gpu_util,
         &history.event_reasons,
+        win,
     );
-    let med =
-        |ring: &Ring<Option<f32>>| median_f32(ring.iter_last(MEDIAN_WINDOW).flatten().copied());
+    let med = |ring: &Ring<Option<f32>>| median_f32(ring.iter_last(win).flatten().copied());
     m.pcie_util = med(&history.pcie_util);
+    m.pcie_bytes_per_s = median_f64(
+        history
+            .pcie_tx_bytes_per_s
+            .iter_last(win)
+            .zip(history.pcie_rx_bytes_per_s.iter_last(win))
+            .filter_map(|(&tx, &rx)| match (tx, rx) {
+                (Some(t), Some(r)) => Some(t.max(r)),
+                (Some(t), None) => Some(t),
+                (None, Some(r)) => Some(r),
+                (None, None) => None,
+            }),
+    );
     m.fp_pipe_active = med(&history.fp_pipe_active);
     m.int_pipe_active = med(&history.int_pipe_active);
     m.sm_clock_mhz = median_f64(
         history
             .sm_clock_mhz
-            .iter_last(MEDIAN_WINDOW)
+            .iter_last(win)
             .flatten()
             .map(|&mhz| f64::from(mhz)),
     )
@@ -279,12 +304,33 @@ pub fn compute_medians(
     gpu_util: &Ring<Option<f32>>,
     event_reasons: &Ring<Option<u64>>,
 ) -> HintMedians {
-    let med =
-        |ring: &Ring<Option<f32>>| median_f32(ring.iter_last(MEDIAN_WINDOW).flatten().copied());
+    compute_medians_window(
+        sm_active,
+        sm_occupancy,
+        tensor_active,
+        dram_active,
+        nvlink_util,
+        gpu_util,
+        event_reasons,
+        MEDIAN_WINDOW,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_medians_window(
+    sm_active: &Ring<Option<f32>>,
+    sm_occupancy: &Ring<Option<f32>>,
+    tensor_active: &Ring<Option<f32>>,
+    dram_active: &Ring<Option<f32>>,
+    nvlink_util: &Ring<Option<f32>>,
+    gpu_util: &Ring<Option<f32>>,
+    event_reasons: &Ring<Option<u64>>,
+    window: usize,
+) -> HintMedians {
+    let med = |ring: &Ring<Option<f32>>| median_f32(ring.iter_last(window).flatten().copied());
     let (power_cap_flag, power_cap_hits, power_cap_samples) =
-        power_cap_majority(event_reasons.iter_last(MEDIAN_WINDOW).flatten().copied());
-    let thermal_hw_flag =
-        thermal_hw_majority(event_reasons.iter_last(MEDIAN_WINDOW).flatten().copied());
+        power_cap_majority(event_reasons.iter_last(window).flatten().copied());
+    let thermal_hw_flag = thermal_hw_majority(event_reasons.iter_last(window).flatten().copied());
 
     HintMedians {
         sm_active: med(sm_active),
@@ -293,6 +339,7 @@ pub fn compute_medians(
         dram_active: med(dram_active),
         nvlink_util: med(nvlink_util),
         pcie_util: None,
+        pcie_bytes_per_s: None,
         fp_pipe_active: None,
         int_pipe_active: None,
         gpu_util: med(gpu_util),
@@ -302,6 +349,55 @@ pub fn compute_medians(
         power_cap_hits,
         power_cap_samples,
     }
+}
+
+/// Checks whether a single instantaneous [`GpuSample`](crate::snapshot::GpuSample) matches the barrier `spin-wait` signature.
+#[must_use]
+pub fn is_sample_spin_wait(sample: &crate::snapshot::GpuSample, nvlink_cap: Option<f64>) -> bool {
+    let Some(sm) = sample.prof.sm_active.value() else {
+        return false;
+    };
+    let sm_spinning =
+        sm >= 0.05 || (sm >= 0.003 && sample.gpu_util.value().is_some_and(|u| u >= 0.50));
+    if !sm_spinning {
+        return false;
+    }
+    let fp_max = [
+        sample.prof.fp16.value(),
+        sample.prof.fp32.value(),
+        sample.prof.fp64.value(),
+    ]
+    .into_iter()
+    .flatten()
+    .reduce(f32::max);
+    let nv_max = match (
+        sample.nvlink_tx_bytes_per_s.value(),
+        sample.nvlink_rx_bytes_per_s.value(),
+    ) {
+        (Some(t), Some(r)) => Some(t.max(r)),
+        (Some(t), None) => Some(t),
+        (None, Some(r)) => Some(r),
+        (None, None) => None,
+    };
+    let nv_idle = match (nv_max, nvlink_cap.filter(|&c| c > 0.0)) {
+        (Some(bytes), Some(cap)) => bytes / cap < 0.02,
+        (Some(bytes), None) => bytes < 1.0e9,
+        (None, _) => true,
+    };
+    let pcie_idle = sample
+        .pcie_tx_bytes_per_s
+        .value()
+        .unwrap_or(0.0)
+        .max(sample.pcie_rx_bytes_per_s.value().unwrap_or(0.0))
+        < 1.0e9;
+
+    sample.prof.tensor.value().is_some_and(|v| v < 0.01)
+        && sample.prof.dram.value().is_some_and(|v| v < 0.02)
+        && fp_max.is_none_or(|v| v < 0.01)
+        && sample.prof.int.value().is_none_or(|v| v < 0.08)
+        && sample.prof.sm_occupancy.value().is_none_or(|v| v < 0.10)
+        && nv_idle
+        && pcie_idle
 }
 
 /// Evaluates the ordered hint rules (or non-profiling fallback) and builds a [`WhyReport`].
@@ -319,27 +415,36 @@ pub fn evaluate_hint(gpu_index: u32, dcgm: DcgmStatus, evidence: HintEvidence) -
         } else {
             "SM active under 5% (processes not visible from this session)"
         };
+        let can_spin = sm >= 0.05 || evidence.has_compute_process || !evidence.processes_visible;
         let sm_spinning = sm >= 0.05 || (sm >= 0.003 && m.gpu_util.is_some_and(|u| u >= 0.50));
-        let is_spin_wait = sm_spinning
+        let pcie_polling = match m.pcie_bytes_per_s {
+            Some(bps) => bps < 1.0e9,
+            None => m.pcie_util.is_none_or(|v| v < 0.025),
+        };
+        let is_spin_wait = can_spin
+            && sm_spinning
             && m.tensor_active.is_some_and(|v| v < 0.01)
             && m.dram_active.is_some_and(|v| v < 0.02)
             && m.fp_pipe_active.is_none_or(|v| v < 0.01)
-            && m.int_pipe_active.is_none_or(|v| v < 0.15)
-            && m.sm_occupancy.is_none_or(|v| v < 0.20)
+            && m.int_pipe_active.is_none_or(|v| v < 0.08)
+            && m.sm_occupancy.is_none_or(|v| v < 0.10)
             && m.nvlink_util.is_none_or(|v| v < 0.02)
-            && m.pcie_util.is_none_or(|v| v < 0.02);
-        let candidates: [(HintKind, &'static str, bool); 9] = [
+            && pcie_polling;
+        let candidates: [(HintKind, &'static str, bool); 10] = [
             (
                 HintKind::PowerCap,
                 "the driver is cutting clocks to stay under the power limit",
-                m.power_cap_flag,
+                m.power_cap_flag && !is_spin_wait,
+            ),
+            (
+                HintKind::ThermalSlowdown,
+                "thermal or hardware slowdown is throttling the GPU",
+                m.thermal_hw_flag && !is_spin_wait,
             ),
             (
                 HintKind::Idle,
                 idle_desc,
-                sm < 0.05
-                    && !is_spin_wait
-                    && (evidence.has_compute_process || !evidence.processes_visible),
+                sm < 0.05 && !is_spin_wait && can_spin,
             ),
             (
                 HintKind::Free,
@@ -376,17 +481,27 @@ pub fn evaluate_hint(gpu_index: u32, dcgm: DcgmStatus, evidence: HintEvidence) -
         return build_report(gpu_index, true, evidence, &candidates);
     }
 
+    evaluate_fallback_hint(gpu_index, evidence)
+}
+
+fn evaluate_fallback_hint(gpu_index: u32, evidence: HintEvidence) -> WhyReport {
+    let m = evidence.medians;
     let util_idle = m.gpu_util.is_some_and(|u| u < 0.05);
     let fallback_idle_desc = if evidence.processes_visible {
         "GPU utilization under 5% while a process holds the GPU"
     } else {
         "GPU utilization under 5% (processes not visible from this session)"
     };
-    let fallback_candidates: [(HintKind, &'static str, bool); 4] = [
+    let fallback_candidates: [(HintKind, &'static str, bool); 5] = [
         (
             HintKind::PowerCap,
             "the driver is cutting clocks to stay under the power limit",
             m.power_cap_flag,
+        ),
+        (
+            HintKind::ThermalSlowdown,
+            "thermal or hardware slowdown is throttling the GPU",
+            m.thermal_hw_flag,
         ),
         (
             HintKind::Idle,
@@ -456,6 +571,7 @@ mod tests {
                 dram_active: Some(0.20),
                 nvlink_util: Some(0.20),
                 pcie_util: Some(0.05),
+                pcie_bytes_per_s: None,
                 fp_pipe_active: Some(0.05),
                 int_pipe_active: Some(0.02),
                 gpu_util: Some(0.50),
@@ -802,5 +918,51 @@ mod tests {
             reasons::HW_SLOWDOWN,
             0
         ]));
+    }
+
+    #[test]
+    fn spin_wait_preempts_power_cap_handles_rdma_pcie_poll_and_thermal_hw_hint() {
+        // 1. Deadlocked barrier SpinWait wins even when SW_POWER_CAP flag is active.
+        let mut capped_spin = active_evidence();
+        capped_spin.medians.sm_active = Some(0.35);
+        capped_spin.medians.sm_occupancy = Some(0.03);
+        capped_spin.medians.tensor_active = Some(0.0);
+        capped_spin.medians.dram_active = Some(0.002);
+        capped_spin.medians.fp_pipe_active = Some(0.0);
+        capped_spin.medians.int_pipe_active = Some(0.02);
+        capped_spin.medians.nvlink_util = Some(0.0);
+        capped_spin.medians.pcie_util = Some(0.0);
+        capped_spin.medians.power_cap_flag = true;
+        let r_capped_spin = evaluate_hint(0, DcgmStatus::Connected, capped_spin);
+        assert_why_invariants(&r_capped_spin, HintKind::SpinWait, HintTone::Warn);
+
+        // 2. Thermal or hardware slowdown flag surfaces ThermalSlowdown hint (not Mixed).
+        let mut hw_slow = active_evidence();
+        hw_slow.medians.thermal_hw_flag = true;
+        hw_slow.medians.sm_active = Some(0.44);
+        hw_slow.medians.tensor_active = Some(0.36);
+        let r_hw = evaluate_hint(1, DcgmStatus::Connected, hw_slow);
+        assert_why_invariants(&r_hw, HintKind::ThermalSlowdown, HintTone::Warn);
+        let r_hw_fb = evaluate_hint(1, DcgmStatus::ProfilingPaused, hw_slow);
+        assert_why_invariants(&r_hw_fb, HintKind::ThermalSlowdown, HintTone::Warn);
+
+        // 3. 360 MB/s PCIe RDMA barrier polling on Gen3 x16 (2.3% util) still classifies as SpinWait.
+        let mut rdma_spin = capped_spin;
+        rdma_spin.medians.power_cap_flag = false;
+        rdma_spin.medians.pcie_util = Some(0.023);
+        rdma_spin.medians.pcie_bytes_per_s = Some(360.0e6);
+        let r_rdma = evaluate_hint(2, DcgmStatus::Connected, rdma_spin);
+        assert_why_invariants(&r_rdma, HintKind::SpinWait, HintTone::Warn);
+
+        // 4. Legitimate L2/shared-memory SFU + INT compute (11% INT, 12% occ) is Mixed, NOT SpinWait.
+        let mut sfu_int = rdma_spin;
+        sfu_int.medians.sm_active = Some(0.28);
+        sfu_int.medians.sm_occupancy = Some(0.12);
+        sfu_int.medians.int_pipe_active = Some(0.11);
+        sfu_int.medians.fp_pipe_active = Some(0.006);
+        sfu_int.medians.dram_active = Some(0.014);
+        sfu_int.medians.pcie_bytes_per_s = Some(200.0e6);
+        let r_sfu = evaluate_hint(3, DcgmStatus::Connected, sfu_int);
+        assert_why_invariants(&r_sfu, HintKind::Mixed, HintTone::Dim);
     }
 }

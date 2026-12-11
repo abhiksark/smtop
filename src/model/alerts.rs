@@ -225,6 +225,8 @@ pub struct GpuAlertInput<'a> {
     pub power_cap_fraction_60s: f32,
     /// Whether `SW_THERMAL` or `HW_THERMAL` was active in the last 60 ticks.
     pub thermal_60s: bool,
+    /// Whether `HW_SLOWDOWN` or `HW_POWER_BRAKE` was active in the last 60 ticks.
+    pub hw_slowdown_60s: bool,
     /// Computed 60-sample `NVLink` error rates per link.
     pub link_rates: &'a [LinkErrorRates],
 }
@@ -263,6 +265,37 @@ fn bytes_to_gib(bytes: u64) -> f64 {
     (bytes as f64) / GIB_F64
 }
 
+/// Counts how many trailing samples in `timestamps` lie within `max_age` of the latest timestamp
+/// (including one boundary sample at or just past `max_age` when available).
+#[must_use]
+pub fn window_for_duration(
+    timestamps: &Ring<SystemTime>,
+    max_age: Duration,
+    include_boundary: bool,
+) -> usize {
+    let Some(&newest) = timestamps.latest() else {
+        return 0;
+    };
+    let len = timestamps.len();
+    let mut count = 0usize;
+    for offset in 0..len {
+        let idx = len - 1 - offset;
+        let Some(&ts) = timestamps.get(idx) else {
+            break;
+        };
+        let age = newest.duration_since(ts).unwrap_or(Duration::ZERO);
+        if age < max_age {
+            count += 1;
+        } else {
+            if include_boundary && (age == max_age || count <= 1) {
+                count += 1;
+            }
+            break;
+        }
+    }
+    count.max(1)
+}
+
 /// Computes per-minute `NVLink` error rate and delta for one cumulative counter ring.
 #[must_use]
 #[allow(clippy::cast_precision_loss)]
@@ -274,7 +307,9 @@ pub fn counter_rate_per_min(
     let mut last: Option<(u64, SystemTime)> = None;
     let mut count = 0usize;
 
-    let window = MINUTE_WINDOW
+    let time_win = window_for_duration(timestamps, Duration::from_secs(60), true);
+    let window = time_win
+        .max(2)
         .min(counter_history.len())
         .min(timestamps.len());
     for (val_opt, &ts) in counter_history
@@ -306,7 +341,7 @@ pub fn counter_rate_per_min(
         .duration_since(first_ts)
         .unwrap_or(Duration::ZERO)
         .as_secs_f64();
-    let rate = if elapsed_secs > 60.0 {
+    let rate = if elapsed_secs > 60.0 || (count >= 5 && elapsed_secs >= 5.0) {
         (delta as f64) * (60.0 / elapsed_secs)
     } else {
         delta as f64
@@ -555,17 +590,32 @@ fn evaluate_gpu_alerts(taken_at: SystemTime, input: &GpuAlertInput<'_>, out: &mu
         });
     }
 
-    // Rule 5 (Warn): SW_THERMAL | HW_THERMAL active in the last 60 samples.
-    if input.thermal_60s {
+    // Rule 5 (Warn): SW_THERMAL | HW_THERMAL | HW_SLOWDOWN | HW_POWER_BRAKE active in the last minute.
+    if input.thermal_60s || input.hw_slowdown_60s {
+        let (text, short_text, long_text) = if input.thermal_60s {
+            (
+                format!("GPU{idx} thermal slowdown"),
+                format!("GPU{idx} thermal"),
+                format!(
+                    "GPU {idx}: clocks were throttled due to thermal slowdown in the last minute."
+                ),
+            )
+        } else {
+            (
+                format!("GPU{idx} hardware slowdown"),
+                format!("GPU{idx} HW slow"),
+                format!(
+                    "GPU {idx}: hardware slowdown or power brake throttled the GPU in the last minute."
+                ),
+            )
+        };
         out.push(Alert {
             key: AlertKey::Thermal { gpu: idx },
             level: AlertLevel::Warn,
             gpu_index: idx,
-            text: format!("GPU{idx} thermal slowdown"),
-            short_text: format!("GPU{idx} thermal"),
-            long_text: format!(
-                "GPU {idx}: clocks were throttled due to thermal slowdown in the last minute."
-            ),
+            text,
+            short_text,
+            long_text,
             active: true,
             last_active_at: taken_at,
         });
@@ -747,9 +797,15 @@ impl AlertTracker {
             self.entries.insert(alert.key, alert);
         }
 
+        let has_active_gpu_spin = active_keys
+            .iter()
+            .any(|k| matches!(k, AlertKey::GpuSpinWait { .. }));
         self.entries.retain(|key, entry| {
             if active_keys.contains(key) {
                 return true;
+            }
+            if has_active_gpu_spin && matches!(key, AlertKey::GpuSpinWait { .. }) {
+                return false;
             }
             entry.active = false;
             taken_at
@@ -882,6 +938,7 @@ mod tests {
             new_xid: None,
             power_cap_fraction_60s: 0.0,
             thermal_60s: false,
+            hw_slowdown_60s: false,
             link_rates: &[],
         }
     }
@@ -982,6 +1039,7 @@ mod tests {
             new_xid: None,
             power_cap_fraction_60s: 0.0,
             thermal_60s: false,
+            hw_slowdown_60s: false,
             link_rates: &[],
         }];
 
@@ -1196,5 +1254,62 @@ mod tests {
             out[1].long_text
         );
         assert!(out[2].text.contains("GPU7 spin-wait"), "{}", out[2].text);
+    }
+
+    #[test]
+    fn sub_minute_rates_hw_slowdown_alerts_and_ungrouped_spin_supersession() {
+        // 1. Sub-minute 200ms sampling scales counter_rate_per_min accurately (~60/min over 19.8s).
+        let mut counts = Ring::with_capacity(120);
+        let mut times = Ring::with_capacity(120);
+        for t in 0..100_u64 {
+            counts.push(Some(10 + t / 5));
+            times.push(SystemTime::UNIX_EPOCH + Duration::from_millis(t * 200));
+        }
+        let (delta, rate) = counter_rate_per_min(&counts, &times);
+        assert_eq!(delta, 19);
+        assert!((rate - 57.57).abs() < 2.0, "rate={rate}");
+
+        // 2. HW_SLOWDOWN | HW_POWER_BRAKE without SW/HW_THERMAL still emits hardware slowdown alert.
+        let gpu1 = GpuSample {
+            index: 1,
+            ..GpuSample::default()
+        };
+        let mut inp = plain_input(&gpu1);
+        inp.hw_slowdown_60s = true;
+        let hw_alerts = evaluate_tick_alerts(at_sec(40), &[inp], &[]);
+        assert_eq!(hw_alerts.len(), 1);
+        assert_eq!(hw_alerts[0].key, AlertKey::Thermal { gpu: 1 });
+        assert!(hw_alerts[0].text.contains("slowdown"));
+
+        // 3. Ungrouped GpuSpinWait shifting primary_gpu from 0 to 1 supersedes stale GPU0 key.
+        let mut tracker = AlertTracker::new();
+        let mut t0 = Vec::new();
+        append_workload_alerts(
+            at_sec(35),
+            &[],
+            &[SustainedSpinWait {
+                root_pid: None,
+                job_name: None,
+                gpus: vec![0, 1, 2, 3],
+            }],
+            &mut t0,
+        );
+        assert_eq!(tracker.update(at_sec(35), t0).len(), 1);
+
+        let mut t1 = Vec::new();
+        append_workload_alerts(
+            at_sec(36),
+            &[],
+            &[SustainedSpinWait {
+                root_pid: None,
+                job_name: None,
+                gpus: vec![1, 2, 3],
+            }],
+            &mut t1,
+        );
+        let merged = tracker.update(at_sec(36), t1);
+        assert_eq!(merged.len(), 1, "merged={merged:?}");
+        assert!(merged[0].active);
+        assert!(merged[0].short_text.contains("GPU1-3"));
     }
 }

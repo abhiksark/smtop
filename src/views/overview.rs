@@ -636,8 +636,9 @@ fn format_mig_jobs_summary(mig_jobs: &[&Job], jiw: usize, dim_style: Style) -> C
 }
 
 fn format_job_diagnostic_line(job: &Job) -> Option<String> {
-    if let Some(first) = job.stragglers.first() {
+    if !job.stragglers.is_empty() {
         if job.stragglers.len() == 1 {
+            let first = &job.stragglers[0];
             let rk = first
                 .local_rank
                 .map_or_else(String::new, |r| format!(" (rank {r})"));
@@ -648,10 +649,28 @@ fn format_job_diagnostic_line(job: &Job) -> Option<String> {
             ));
         }
         let ids: Vec<u32> = job.stragglers.iter().map(|s| s.gpu_index).collect();
+        let mut ordered: Vec<_> = job.stragglers.iter().collect();
+        ordered.sort_by_key(|s| (s.cause.severity_rank(), s.gpu_index));
+        let worst = ordered[0];
+        let same_cause = ordered.iter().all(|s| s.cause == worst.cause);
+        if same_cause {
+            return Some(format!(
+                " \u{25c6} GPU{} stragglers \u{b7} {}",
+                format_gpu_list(&ids),
+                worst.summary_clause()
+            ));
+        }
+        let mut causes = Vec::new();
+        for s in &ordered {
+            let entry = format!("GPU{} {}", s.gpu_index, s.cause.short_label());
+            if causes.len() < 2 {
+                causes.push(entry);
+            }
+        }
         return Some(format!(
             " \u{25c6} GPU{} stragglers \u{b7} {}",
             format_gpu_list(&ids),
-            first.summary_clause()
+            causes.join(", ")
         ));
     }
     if !job.spin_wait_gpus.is_empty() {
@@ -706,7 +725,24 @@ fn build_jobs_panel_lines(ctx: &RenderCtx<'_>, jiw: usize) -> Vec<CellLine> {
             jiw,
             text_style,
         )]));
-        if j.workers.count > 0 {
+        let diag = format_job_diagnostic_line(j);
+        if let Some(diag_txt) = &diag {
+            job_lines.push(CellLine::new(vec![exact_span(diag_txt, jiw, warn_style)]));
+        }
+        if !mig_jobs.is_empty() && job_lines.len() < 4 {
+            if j.workers.count > 0 && job_lines.len() < 3 {
+                let w_cpu = (j.workers.cpu_cores * 100.0).round() as u32;
+                job_lines.push(CellLine::new(vec![exact_span(
+                    &format!(
+                        " {} dataloader workers \u{b7} CPU {w_cpu}%",
+                        j.workers.count
+                    ),
+                    jiw,
+                    dim_style,
+                )]));
+            }
+            job_lines.push(format_mig_jobs_summary(&mig_jobs, jiw, dim_style));
+        } else if j.workers.count > 0 && job_lines.len() < 4 {
             let w_cpu = (j.workers.cpu_cores * 100.0).round() as u32;
             job_lines.push(CellLine::new(vec![exact_span(
                 &format!(
@@ -717,15 +753,7 @@ fn build_jobs_panel_lines(ctx: &RenderCtx<'_>, jiw: usize) -> Vec<CellLine> {
                 dim_style,
             )]));
         }
-        let diag = format_job_diagnostic_line(j);
-        if let Some(diag_txt) = &diag
-            && (mig_jobs.is_empty() || job_lines.len() < 3)
-        {
-            job_lines.push(CellLine::new(vec![exact_span(diag_txt, jiw, warn_style)]));
-        }
-        if !mig_jobs.is_empty() && job_lines.len() < 4 {
-            job_lines.push(format_mig_jobs_summary(&mig_jobs, jiw, dim_style));
-        } else if diag.is_none() && mig_jobs.is_empty() {
+        if diag.is_none() && mig_jobs.is_empty() && job_lines.len() < 4 {
             job_lines.push(CellLine::new(vec![exact_span(
                 " press 4 to see each rank",
                 jiw,
@@ -754,7 +782,10 @@ fn append_multi_job_lines(
 
     let reserve_mig = usize::from(!mig_jobs.is_empty() && !main_jobs.is_empty());
     let limit = 4_usize.saturating_sub(reserve_mig);
-    for (idx, j) in main_jobs.iter().take(limit).enumerate() {
+    let shown_main = main_jobs.len().min(limit);
+    let mut spare_diag_rows = limit.saturating_sub(shown_main);
+
+    for (idx, j) in main_jobs.iter().take(shown_main).enumerate() {
         let is_sel = j.gpus.contains(&ctx.selected_gpu);
         let all_idle = !j.gpus.is_empty()
             && j.gpus
@@ -787,6 +818,12 @@ fn append_multi_job_lines(
             jiw,
             st,
         )]));
+        if spare_diag_rows > 0
+            && let Some(diag) = format_job_diagnostic_line(j)
+        {
+            job_lines.push(CellLine::new(vec![exact_span(&diag, jiw, warn_style)]));
+            spare_diag_rows -= 1;
+        }
     }
     if !mig_jobs.is_empty() && job_lines.len() < 4 {
         job_lines.push(format_mig_jobs_summary(mig_jobs, jiw, dim_style));
@@ -1146,6 +1183,186 @@ mod tests {
         assert!(
             partial_diag.contains("waiting while peers run"),
             "{partial_diag}"
+        );
+    }
+
+    fn build_mixed_straggler_and_mig_model() -> crate::model::Model {
+        use crate::model::Model;
+        use crate::snapshot::{
+            Clocks, DcgmStatus, GpuProcess, GpuSample, HostSample, MigSample, ProcInfo,
+            ProcessList, Profiling, Reading, Snapshot, reasons,
+        };
+        use std::time::{Duration, SystemTime};
+
+        let mut model = Model::new();
+        let mk_p = |pid, ppid, user: &str, comm: &str, lr| ProcInfo {
+            pid,
+            ppid,
+            user: Some(user.into()),
+            comm: comm.into(),
+            local_rank: lr,
+            ..ProcInfo::default()
+        };
+        let mut procs = vec![
+            mk_p(80, 1, "alice", "torchrun", None),
+            mk_p(99, 1, "bob", "python", None),
+        ];
+        let mut gprocs = vec![GpuProcess {
+            pid: 99,
+            gpu_uuid: "GPU-7".into(),
+            gpu_instance: Some(0),
+            used_bytes: Some(5 << 30),
+            share: None,
+        }];
+        for i in 0..6_u32 {
+            procs.push(mk_p(81 + i, 80, "alice", "python", Some(i)));
+            let mut w = mk_p(200 + i, 81 + i, "alice", "pt_data_worker", None);
+            w.cpu_cores = 1.5;
+            procs.push(w);
+            gprocs.push(GpuProcess {
+                pid: 81 + i,
+                gpu_uuid: format!("GPU-{i}"),
+                gpu_instance: None,
+                used_bytes: Some(40 << 30),
+                share: None,
+            });
+        }
+        let gpus: Vec<GpuSample> = (0..8_u32)
+            .map(|i| GpuSample {
+                index: i,
+                uuid: format!("GPU-{i}"),
+                nvml_visible: true,
+                mig_enabled: i == 7,
+                migs: if i == 7 {
+                    vec![MigSample {
+                        gpu_instance: 0,
+                        profile: "1g.10gb".into(),
+                        ..MigSample::default()
+                    }]
+                } else {
+                    Vec::new()
+                },
+                prof: Profiling {
+                    sm_active: Reading::Value(match i {
+                        1 => 0.52,
+                        5 => 0.0,
+                        _ => 0.86,
+                    }),
+                    tensor: Reading::Value(if i == 5 { 0.0 } else { 0.65 }),
+                    ..Profiling::default()
+                },
+                clocks: Clocks {
+                    sm_mhz: Reading::Value(if i == 1 { 1380 } else { 1980 }),
+                    sm_max_mhz: Reading::Value(1980),
+                    event_reasons: Reading::Value(if i == 1 { reasons::SW_POWER_CAP } else { 0 }),
+                    ..Clocks::default()
+                },
+                ..GpuSample::default()
+            })
+            .collect();
+        model.ingest(Snapshot {
+            taken_at: SystemTime::UNIX_EPOCH + Duration::from_secs(1),
+            dcgm: DcgmStatus::Connected,
+            gpus,
+            processes: ProcessList::Listed(gprocs),
+            host: HostSample {
+                procs,
+                ..HostSample::default()
+            },
+            ..Snapshot::default()
+        });
+        model
+    }
+
+    #[test]
+    fn jobs_panel_prioritizes_diagnostics_lists_severe_causes_and_expands_two_job_stragglers() {
+        use crate::views::ViewState;
+
+        let model = build_mixed_straggler_and_mig_model();
+        let vs = ViewState::default();
+        let ctx = RenderCtx::new(&model, &vs);
+        let txt = build_jobs_panel_lines(&ctx, 78)
+            .iter()
+            .map(CellLine::plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            txt.contains("\u{25c6} GPU") && txt.contains("rank stalled"),
+            "{txt}"
+        );
+        assert!(
+            model
+                .why(0)
+                .unwrap()
+                .peer_note
+                .as_deref()
+                .is_some_and(|n| n.contains("GPU 5"))
+        );
+
+        // Same-cause multi-straggler & two-job spare-row expansion.
+        let mut two_model = crate::model::Model::new();
+        let mut two_hosts = Vec::new();
+        let mut two_gprocs = Vec::new();
+        for (root, off) in [(300_u32, 0_u32), (400, 4)] {
+            two_hosts.push(crate::snapshot::ProcInfo {
+                pid: root,
+                ppid: 1,
+                comm: "torchrun".into(),
+                cmdline: Some("torchrun tp4.py".into()),
+                ..Default::default()
+            });
+            for r in 0..4_u32 {
+                two_hosts.push(crate::snapshot::ProcInfo {
+                    pid: root + 1 + r,
+                    ppid: root,
+                    comm: "python".into(),
+                    local_rank: Some(r),
+                    ..Default::default()
+                });
+                two_gprocs.push(crate::snapshot::GpuProcess {
+                    pid: root + 1 + r,
+                    gpu_uuid: format!("GPU-{}", off + r),
+                    gpu_instance: None,
+                    used_bytes: Some(20 << 30),
+                    share: None,
+                });
+            }
+        }
+        let two_gpus: Vec<_> = (0..8_u32)
+            .map(|i| crate::snapshot::GpuSample {
+                index: i,
+                uuid: format!("GPU-{i}"),
+                nvml_visible: true,
+                prof: crate::snapshot::Profiling {
+                    sm_active: crate::snapshot::Reading::Value(if i >= 6 { 0.0 } else { 0.85 }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .collect();
+        two_model.ingest(crate::snapshot::Snapshot {
+            dcgm: crate::snapshot::DcgmStatus::Connected,
+            gpus: two_gpus,
+            processes: crate::snapshot::ProcessList::Listed(two_gprocs),
+            host: crate::snapshot::HostSample {
+                procs: two_hosts,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let vs6 = ViewState {
+            selected_gpu: 6,
+            ..ViewState::default()
+        };
+        let ctx6 = RenderCtx::new(&two_model, &vs6);
+        let two_txt = build_jobs_panel_lines(&ctx6, 78)
+            .iter()
+            .map(CellLine::plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            two_txt.contains("GPU6-7 stragglers") && two_txt.contains("rank stalled"),
+            "{two_txt}"
         );
     }
 }

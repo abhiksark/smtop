@@ -5,8 +5,8 @@
 # smtop
 
 [![CI](https://img.shields.io/github/actions/workflow/status/abhiksark/smtop/ci.yml?branch=main&label=CI)](https://github.com/abhiksark/smtop/actions/workflows/ci.yml)
-[![Crates.io](https://img.shields.io/crates/v/smtop?include_prereleases)](https://crates.io/crates/smtop)
-[![Release](https://img.shields.io/github/v/release/abhiksark/smtop?include_prereleases&label=release)](https://github.com/abhiksark/smtop/releases)
+[![Crates.io](https://img.shields.io/crates/v/smtop)](https://crates.io/crates/smtop)
+[![Release](https://img.shields.io/github/v/release/abhiksark/smtop?label=release)](https://github.com/abhiksark/smtop/releases)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![MSRV: 1.88+](https://img.shields.io/badge/MSRV-1.88%2B-orange)](https://www.rust-lang.org)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/abhiksark/smtop/badge)](https://scorecard.dev/viewer/?uri=github.com/abhiksark/smtop)
@@ -99,13 +99,6 @@ cargo install --locked smtop
 cargo binstall smtop
 ```
 
-While smtop is in alpha prereleases (before `0.1.0`), Cargo requires an explicit prerelease version:
-
-```sh
-cargo install --locked smtop --version 0.1.0-alpha.4
-cargo binstall smtop@0.1.0-alpha.4
-```
-
 ### From Git
 
 Build and install the latest `main` (or a release tag) directly from GitHub:
@@ -116,7 +109,7 @@ cargo install --locked --git https://github.com/abhiksark/smtop
 
 ### Prebuilt binary (GitHub Releases)
 
-Each release on [GitHub Releases](https://github.com/abhiksark/smtop/releases) provides an archive named `smtop-<tag>-x86_64-unknown-linux-gnu.tar.gz`, where `<tag>` is the release tag, for example `v0.1.0-alpha.4`.
+Each release on [GitHub Releases](https://github.com/abhiksark/smtop/releases) provides an archive named `smtop-<tag>-x86_64-unknown-linux-gnu.tar.gz`, where `<tag>` is the release tag, for example `v0.1.0`.
 
 1. Download the archive and its `.sha256` file from the latest release.
 2. Verify the archive: `sha256sum -c smtop-<tag>-x86_64-unknown-linux-gnu.tar.gz.sha256`

@@ -23,9 +23,26 @@ version = "0.1.0-alpha.3"
 edition = "2024"
 rust-version = "1.88"
 description = "Terminal monitor for NVIDIA datacenter GPUs, built on DCGM profiling counters"
+readme = "README.md"
 repository = "https://github.com/abhiksark/smtop"
 license = "Apache-2.0"
-publish = false
+keywords = ["nvidia", "gpu", "dcgm", "tui", "monitoring"]
+categories = [
+    "command-line-utilities",
+    "development-tools::profiling",
+    "hardware-support",
+]
+include = [
+    "/src/**",
+    "/CHANGELOG.md",
+    "/LICENSE",
+    "/README.md",
+]
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.tar.gz"
+bin-dir = "{ name }-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
 
 [lints]
 workspace = true

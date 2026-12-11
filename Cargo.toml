@@ -19,7 +19,7 @@ undocumented_unsafe_blocks = "warn"
 
 [package]
 name = "smtop"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 edition = "2024"
 rust-version = "1.88"
 description = "Terminal monitor for NVIDIA datacenter GPUs, built on DCGM profiling counters"

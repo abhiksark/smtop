@@ -102,8 +102,8 @@ cargo binstall smtop
 While smtop is in alpha prereleases (before `0.1.0`), Cargo requires an explicit prerelease version:
 
 ```sh
-cargo install --locked smtop --version 0.1.0-alpha.3
-cargo binstall smtop@0.1.0-alpha.3
+cargo install --locked smtop --version 0.1.0-alpha.4
+cargo binstall smtop@0.1.0-alpha.4
 ```
 
 ### From Git
@@ -116,7 +116,7 @@ cargo install --locked --git https://github.com/abhiksark/smtop
 
 ### Prebuilt binary (GitHub Releases)
 
-Each release on [GitHub Releases](https://github.com/abhiksark/smtop/releases) provides an archive named `smtop-<tag>-x86_64-unknown-linux-gnu.tar.gz`, where `<tag>` is the release tag, for example `v0.1.0-alpha.3`.
+Each release on [GitHub Releases](https://github.com/abhiksark/smtop/releases) provides an archive named `smtop-<tag>-x86_64-unknown-linux-gnu.tar.gz`, where `<tag>` is the release tag, for example `v0.1.0-alpha.4`.
 
 1. Download the archive and its `.sha256` file from the latest release.
 2. Verify the archive: `sha256sum -c smtop-<tag>-x86_64-unknown-linux-gnu.tar.gz.sha256`

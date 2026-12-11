@@ -10,6 +10,21 @@ The format is based on [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+## [0.1.0-alpha.4] - 2026-12-11
+
+### Added
+
+- Automated publishing to crates.io, `cargo-binstall` binary installation metadata, and Sigstore build-provenance attestation bundles on GitHub Release archives.
+
+### Fixed
+
+- Completed uncorrectable HBM row remaps (`retired_pages_pending == false`) now report `GPU{i} 1 row remapped` / `GPU{i} {n} rows remapped` instead of `GPU{i} row remap pending`.
+- Non-interactive invocations (such as `ssh <node> smtop` without `-t`) now fail immediately before DCGM initialization with actionable terminal guidance (`ssh -t <node> smtop` or `srun --pty smtop`) instead of a raw `os error 6`.
+- `Processes` right-preserves trailing ` (rank N)` badges when ellipsizing long multi-rank command lines.
+- GPU-less hosts with `libdcgm.so.4` installed (such as cluster login or head nodes) now report `No NVIDIA driver or GPUs found on this host. Run smtop on a GPU node, or pass --demo.` instead of suggesting `sudo systemctl start nvidia-dcgm`.
+- Medium-width terminal headers retain `counters released` and `profiling paused` instead of collapsing to `DCGM ✓`.
+- The minimum-size prompt steps down to `minimum size` / `min size` below 20 columns instead of mid-phrase clipping `smtop needs at…`.
+
 ## [0.1.0-alpha.3] - 2026-12-11
 
 ### Fixed
@@ -47,7 +62,8 @@ The format is based on [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.
 - The repository foundation: build tooling, continuous integration, license, contribution and security documents.
 - `smtop doctor`, which prints a node report to attach to bug reports.
 
-[Unreleased]: https://github.com/abhiksark/smtop/compare/v0.1.0-alpha.3...HEAD
+[Unreleased]: https://github.com/abhiksark/smtop/compare/v0.1.0-alpha.4...HEAD
+[0.1.0-alpha.4]: https://github.com/abhiksark/smtop/compare/v0.1.0-alpha.3...v0.1.0-alpha.4
 [0.1.0-alpha.3]: https://github.com/abhiksark/smtop/compare/v0.1.0-alpha.2...v0.1.0-alpha.3
 [0.1.0-alpha.2]: https://github.com/abhiksark/smtop/compare/v0.1.0-alpha.1...v0.1.0-alpha.2
 [0.1.0-alpha.1]: https://github.com/abhiksark/smtop/releases/tag/v0.1.0-alpha.1

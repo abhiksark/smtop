@@ -102,6 +102,8 @@ pub struct GpuHistory {
     pub pcie_util: Ring<Option<f32>>,
     /// Maximum non-tensor floating-point pipe active ratio (`max(fp16, fp32, fp64)`).
     pub fp_pipe_active: Ring<Option<f32>>,
+    /// Integer pipe active ratio (`0.0..=1.0`).
+    pub int_pipe_active: Ring<Option<f32>>,
     /// Power fraction (`power_w / power_limit_w`).
     pub power_util: Ring<Option<f32>>,
     /// Coarse `GPU` utilization (`DCGM` field 203).
@@ -124,6 +126,8 @@ pub struct GpuHistory {
     pub fb_used_bytes: Ring<Option<u64>>,
     /// Clock throttle event reason bitmask.
     pub event_reasons: Ring<Option<u64>>,
+    /// Cumulative `PCIe` replay counter.
+    pub pcie_replays: Ring<Option<u64>>,
 }
 
 impl GpuHistory {
@@ -152,6 +156,7 @@ impl GpuHistory {
         self.pcie_rx_util.push(None);
         self.pcie_util.push(None);
         self.fp_pipe_active.push(None);
+        self.int_pipe_active.push(None);
         self.power_util.push(None);
         self.gpu_util.push(None);
         self.sm_clock_mhz.push(None);
@@ -163,6 +168,7 @@ impl GpuHistory {
         self.gpu_temp_c.push(None);
         self.fb_used_bytes.push(None);
         self.event_reasons.push(None);
+        self.pcie_replays.push(None);
     }
 
     /// Appends a live `GpuSample` using `caps` to compute normalized bandwidth ratios.
@@ -183,6 +189,7 @@ impl GpuHistory {
         .flatten()
         .reduce(f32::max);
         self.fp_pipe_active.push(fp_max);
+        self.int_pipe_active.push(gpu.prof.int.value());
 
         let nv_tx = gpu.nvlink_tx_bytes_per_s.value();
         let nv_rx = gpu.nvlink_rx_bytes_per_s.value();
@@ -224,6 +231,7 @@ impl GpuHistory {
         self.gpu_temp_c.push(gpu.gpu_temp_c.value());
         self.fb_used_bytes.push(gpu.fb_used_bytes.value());
         self.event_reasons.push(gpu.clocks.event_reasons.value());
+        self.pcie_replays.push(gpu.health.pcie_replays.value());
     }
 }
 

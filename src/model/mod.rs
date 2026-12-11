@@ -99,9 +99,13 @@ pub struct GpuState {
     pub migs: Vec<MigState>,
     xid_state: XidBaseline,
     link_counters: BTreeMap<u8, LinkCounterHistory>,
-    straggler_streak: usize,
-    spin_wait_streak: usize,
+    workload_ticks: usize,
+    straggler_window: u32,
+    spin_wait_window: u32,
 }
+
+const WORKLOAD_WINDOW_MASK: u32 = (1_u32 << STRAGGLER_HOLD_SAMPLES) - 1;
+const WORKLOAD_HOLD_MIN_HITS: u32 = 22;
 
 impl GpuState {
     fn new(sample: GpuSample) -> Self {
@@ -123,9 +127,22 @@ impl GpuState {
             migs: Vec::new(),
             xid_state: XidBaseline::Pending,
             link_counters: BTreeMap::new(),
-            straggler_streak: 0,
-            spin_wait_streak: 0,
+            workload_ticks: 0,
+            straggler_window: 0,
+            spin_wait_window: 0,
         }
+    }
+
+    const fn is_sustained_straggler(&self) -> bool {
+        self.workload_ticks >= STRAGGLER_HOLD_SAMPLES
+            && self.straggler_window.count_ones() >= WORKLOAD_HOLD_MIN_HITS
+            && (self.straggler_window & 0b111) != 0
+    }
+
+    const fn is_sustained_spin_wait(&self) -> bool {
+        self.workload_ticks >= STRAGGLER_HOLD_SAMPLES
+            && self.spin_wait_window.count_ones() >= WORKLOAD_HOLD_MIN_HITS
+            && (self.spin_wait_window & 0b111) != 0
     }
 
     /// Returns the link with the largest rising error delta over the last 60 samples, if any.
@@ -308,28 +325,10 @@ impl Model {
             let signals: HashMap<u32, GpuPeerSignal> = self
                 .gpus
                 .iter()
-                .map(|g| {
-                    let throttle = if g.throttle_last_min.thermal || g.throttle_last_min.hw_slowdown
-                    {
-                        PeerThrottle::ThermalOrHw
-                    } else if g.medians.power_cap_flag {
-                        PeerThrottle::PowerCap
-                    } else {
-                        PeerThrottle::None
-                    };
-                    (
-                        g.index,
-                        GpuPeerSignal {
-                            sm_active: g.medians.sm_active,
-                            sm_clock_mhz: g.medians.sm_clock_mhz,
-                            throttle,
-                            has_link_errors: g.worst_link_error().is_some(),
-                            spin_waiting: g.hint.kind == HintKind::SpinWait,
-                        },
-                    )
-                })
+                .map(|g| (g.index, build_peer_signal(g)))
                 .collect();
-            jobs::analyze_job_stragglers(&mut self.jobs, &signals)
+            let mig_medians = collect_mig_sm_medians(&self.gpus);
+            jobs::analyze_job_stragglers_with_mig(&mut self.jobs, &signals, &mig_medians)
         };
 
         let straggler_gpus: HashSet<u32> = self
@@ -341,19 +340,17 @@ impl Model {
         for state in &mut self.gpus {
             state.is_outlier = outlier_set.contains(&state.index);
             if profiling_off {
-                state.straggler_streak = 0;
-                state.spin_wait_streak = 0;
+                state.workload_ticks = 0;
+                state.straggler_window = 0;
+                state.spin_wait_window = 0;
             } else if !reconnecting {
-                state.straggler_streak = if straggler_gpus.contains(&state.index) {
-                    state.straggler_streak + 1
-                } else {
-                    0
-                };
-                state.spin_wait_streak = if state.hint.kind == HintKind::SpinWait {
-                    state.spin_wait_streak + 1
-                } else {
-                    0
-                };
+                state.workload_ticks = state.workload_ticks.saturating_add(1);
+                let is_straggler = u32::from(straggler_gpus.contains(&state.index));
+                let is_spin = u32::from(state.hint.kind == HintKind::SpinWait);
+                state.straggler_window =
+                    ((state.straggler_window << 1) | is_straggler) & WORKLOAD_WINDOW_MASK;
+                state.spin_wait_window =
+                    ((state.spin_wait_window << 1) | is_spin) & WORKLOAD_WINDOW_MASK;
             }
         }
         populate_peer_notes(&mut self.gpus, &self.jobs, profiling_off);
@@ -683,6 +680,109 @@ fn summarize_minute_reasons(event_reasons: &Ring<Option<u64>>) -> ThrottleWindow
     }
 }
 
+fn build_peer_signal(g: &GpuState) -> GpuPeerSignal {
+    let throttle = if g.medians.thermal_hw_flag {
+        PeerThrottle::ThermalOrHw
+    } else if g.medians.power_cap_flag {
+        PeerThrottle::PowerCap
+    } else {
+        PeerThrottle::None
+    };
+    let pcie_link_score = g
+        .latest
+        .health
+        .pcie_gen
+        .value()
+        .zip(g.latest.health.pcie_width.value())
+        .map(|(gn, wd)| gn.saturating_mul(wd));
+    let pcie_replay_delta = counter_window_delta(&g.history.pcie_replays, MINUTE_WINDOW);
+    let (idle_fraction_30s, mean_sm_30s) = compute_30s_duty_cycle(&g.history);
+
+    GpuPeerSignal {
+        sm_active: g.medians.sm_active,
+        sm_clock_mhz: g.medians.sm_clock_mhz,
+        throttle,
+        has_link_errors: g.worst_link_error().is_some(),
+        spin_waiting: g.hint.kind == HintKind::SpinWait,
+        pcie_link_score,
+        pcie_replay_delta,
+        idle_fraction_30s,
+        mean_sm_30s,
+    }
+}
+
+fn counter_window_delta(ring: &Ring<Option<u64>>, window: usize) -> u64 {
+    let mut iter = ring.iter_last(window).flatten().copied();
+    let Some(first) = iter.next() else {
+        return 0;
+    };
+    let last = iter.last().unwrap_or(first);
+    last.saturating_sub(first)
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn compute_30s_duty_cycle(history: &GpuHistory) -> (Option<f32>, Option<f32>) {
+    let mut count = 0_usize;
+    let mut stalled_idle = 0_usize;
+    let mut stall_runs = 0_usize;
+    let mut in_stall = false;
+    let mut trailing_active = 0_usize;
+    let mut sm_sum = 0.0_f32;
+
+    let sm_it = history.sm_active.iter_last(STRAGGLER_HOLD_SAMPLES);
+    let gu_it = history.gpu_util.iter_last(STRAGGLER_HOLD_SAMPLES);
+    let ten_it = history.tensor_active.iter_last(STRAGGLER_HOLD_SAMPLES);
+
+    for ((&sm_opt, &gu_opt), &ten_opt) in sm_it.zip(gu_it).zip(ten_it) {
+        let Some(sm) = sm_opt else {
+            continue;
+        };
+        count += 1;
+        sm_sum += sm;
+        let one_sm_spin =
+            sm >= 0.003 && gu_opt.is_some_and(|u| u >= 0.50) && ten_opt.is_some_and(|t| t < 0.01);
+        if sm < 0.05 && !one_sm_spin {
+            stalled_idle += 1;
+            if !in_stall {
+                stall_runs += 1;
+                in_stall = true;
+            }
+            trailing_active = 0;
+        } else {
+            in_stall = false;
+            trailing_active += 1;
+        }
+    }
+    if count < 12 {
+        return (None, None);
+    }
+    let denom = count as f32;
+    let idle_frac = if stall_runs >= 2 && trailing_active <= 9 {
+        (stalled_idle as f32) / denom
+    } else {
+        0.0
+    };
+    (Some(idle_frac), Some(sm_sum / denom))
+}
+
+fn collect_mig_sm_medians(gpus: &[GpuState]) -> HashMap<(u32, u32), f32> {
+    let mut out = HashMap::new();
+    for g in gpus {
+        for mig in &g.migs {
+            if let Some(med) = ring::median_f32(
+                mig.history
+                    .sm_active
+                    .iter_last(hints::MEDIAN_WINDOW)
+                    .flatten()
+                    .copied(),
+            ) {
+                out.insert((g.index, mig.gpu_instance), med);
+            }
+        }
+    }
+    out
+}
+
 fn populate_peer_notes(gpus: &mut [GpuState], jobs: &[Job], profiling_off: bool) {
     for state in gpus {
         state.why.peer_note = None;
@@ -722,6 +822,26 @@ fn populate_peer_notes(gpus: &mut [GpuState], jobs: &[Job], profiling_off: bool)
                 first.gpu_index,
                 first.summary_clause()
             ));
+        } else if !job.spin_wait_gpus.is_empty() {
+            let range = jobs::format_gpu_list(&job.spin_wait_gpus);
+            let spinning_here = state.hint.kind == HintKind::SpinWait;
+            state.why.peer_warn = spinning_here;
+            state.why.peer_note = Some(if spinning_here {
+                format!(
+                    "Peers: GPU {range} in {} spin-waiting while peer GPUs remain active.",
+                    job.name
+                )
+            } else {
+                format!(
+                    "Peers: Peer GPU {range} in {} waiting on barrier while this GPU runs.",
+                    job.name
+                )
+            });
+        } else if state.is_outlier {
+            state.why.peer_note = Some(format!(
+                "Peers: \u{25c6} SM active on GPU {} differs from {} peer median.",
+                state.index, job.name
+            ));
         }
     }
 }
@@ -741,7 +861,7 @@ fn collect_sustained_workload_alerts(
         for s in &job.stragglers {
             let sustained = gpus
                 .iter()
-                .any(|g| g.index == s.gpu_index && g.straggler_streak >= STRAGGLER_HOLD_SAMPLES);
+                .any(|g| g.index == s.gpu_index && g.is_sustained_straggler());
             if sustained {
                 stragglers.push(SustainedStraggler {
                     root_pid: job.root_pid,
@@ -756,8 +876,11 @@ fn collect_sustained_workload_alerts(
                 .iter()
                 .copied()
                 .filter(|&idx| {
-                    gpus.iter()
-                        .any(|g| g.index == idx && g.spin_wait_streak >= STRAGGLER_HOLD_SAMPLES)
+                    gpus.iter().any(|g| {
+                        g.index == idx
+                            && g.hint.kind == HintKind::SpinWait
+                            && g.is_sustained_spin_wait()
+                    })
                 })
                 .collect();
             if !spinning.is_empty() {
@@ -772,7 +895,11 @@ fn collect_sustained_workload_alerts(
 
     let ungrouped_spin: Vec<u32> = gpus
         .iter()
-        .filter(|g| !job_gpus.contains(&g.index) && g.spin_wait_streak >= STRAGGLER_HOLD_SAMPLES)
+        .filter(|g| {
+            !job_gpus.contains(&g.index)
+                && g.hint.kind == HintKind::SpinWait
+                && g.is_sustained_spin_wait()
+        })
         .map(|g| g.index)
         .collect();
     if !ungrouped_spin.is_empty() {
@@ -1468,6 +1595,166 @@ mod tests {
                 .alerts()
                 .iter()
                 .any(|a| a.text.contains("GPU1 spin-wait") && a.text.contains("barrier stall"))
+        );
+    }
+
+    #[test]
+    fn model_catches_periodic_stalls_and_one_tick_blips() {
+        let mut procs = vec![ProcInfo {
+            pid: 100,
+            ppid: 1,
+            comm: "torchrun".to_owned(),
+            cmdline: Some("torchrun train.py".to_owned()),
+            ..ProcInfo::default()
+        }];
+        for r in 0..3_u32 {
+            procs.push(ProcInfo {
+                pid: 101 + r,
+                ppid: 100,
+                comm: "python".to_owned(),
+                local_rank: Some(r),
+                ..ProcInfo::default()
+            });
+        }
+
+        // Periodic 4s/12s single-rank stall + 1-tick blip tolerance in 30-tick alert window.
+        let listed_3 = ProcessList::Listed(
+            (0..3_u32)
+                .map(|r| GpuProcess {
+                    pid: 101 + r,
+                    gpu_uuid: format!("GPU-{r}"),
+                    gpu_instance: None,
+                    used_bytes: Some(10 * GIB),
+                    share: None,
+                })
+                .collect(),
+        );
+        let mut periodic_model = Model::new();
+        for sec in 0..42_u64 {
+            let mut g0 = base_gpu(0);
+            let mut g1 = base_gpu(1);
+            let mut g2 = base_gpu(2);
+            if sec % 12 >= 8 {
+                let spin = Profiling {
+                    sm_active: Reading::Value(0.12),
+                    sm_occupancy: Reading::Value(0.03),
+                    tensor: Reading::Value(0.0),
+                    dram: Reading::Value(0.0),
+                    fp32: Reading::Value(0.0),
+                    ..Profiling::default()
+                };
+                g0.prof = spin;
+                g1.prof = spin;
+                g2.prof.sm_active = Reading::Value(0.0);
+                g2.prof.tensor = Reading::Value(0.0);
+                g2.prof.dram = Reading::Value(0.0);
+                g2.gpu_util = Reading::Value(0.0);
+            }
+            periodic_model.ingest(Snapshot {
+                taken_at: at_sec(sec),
+                dcgm: DcgmStatus::Connected,
+                hostname: "node-p".to_owned(),
+                gpus: vec![g0, g1, g2],
+                processes: listed_3.clone(),
+                host: HostSample {
+                    procs: procs.clone(),
+                    ..HostSample::default()
+                },
+            });
+        }
+        assert!(
+            periodic_model
+                .alerts()
+                .iter()
+                .any(|a| a.text.contains("GPU2 straggler")),
+            "periodic 4s/12s stall must trigger GPU2 straggler alert"
+        );
+    }
+
+    #[test]
+    fn model_catches_multi_slice_mig_stragglers_across_two_physical_gpus() {
+        let mut procs = vec![ProcInfo {
+            pid: 100,
+            ppid: 1,
+            comm: "torchrun".to_owned(),
+            cmdline: Some("torchrun train.py".to_owned()),
+            ..ProcInfo::default()
+        }];
+        for r in 0..4_u32 {
+            procs.push(ProcInfo {
+                pid: 101 + r,
+                ppid: 100,
+                comm: "python".to_owned(),
+                local_rank: Some(r),
+                ..ProcInfo::default()
+            });
+        }
+        let mig_listed = ProcessList::Listed(vec![
+            GpuProcess {
+                pid: 101,
+                gpu_uuid: "GPU-0".to_owned(),
+                gpu_instance: Some(1),
+                used_bytes: Some(20 * GIB),
+                share: None,
+            },
+            GpuProcess {
+                pid: 102,
+                gpu_uuid: "GPU-0".to_owned(),
+                gpu_instance: Some(2),
+                used_bytes: Some(20 * GIB),
+                share: None,
+            },
+            GpuProcess {
+                pid: 103,
+                gpu_uuid: "GPU-1".to_owned(),
+                gpu_instance: Some(1),
+                used_bytes: Some(20 * GIB),
+                share: None,
+            },
+            GpuProcess {
+                pid: 104,
+                gpu_uuid: "GPU-1".to_owned(),
+                gpu_instance: Some(2),
+                used_bytes: Some(20 * GIB),
+                share: None,
+            },
+        ]);
+        let mut mig_model = Model::new();
+        let make_slice = |gi: u32, sm: f32| MigSample {
+            gpu_instance: gi,
+            profile: "3g.40gb".to_owned(),
+            fb_total_bytes: Reading::Value(40 * GIB),
+            fb_used_bytes: Reading::Value(20 * GIB),
+            prof: Profiling {
+                sm_active: Reading::Value(sm),
+                ..Profiling::default()
+            },
+        };
+        for sec in 0..30_u64 {
+            let mut mg0 = base_gpu(0);
+            mg0.mig_enabled = true;
+            mg0.migs = vec![make_slice(1, 0.88), make_slice(2, 0.88)];
+            let mut mg1 = base_gpu(1);
+            mg1.mig_enabled = true;
+            mg1.migs = vec![make_slice(1, 0.88), make_slice(2, 0.02)];
+            mig_model.ingest(Snapshot {
+                taken_at: at_sec(sec),
+                dcgm: DcgmStatus::Connected,
+                hostname: "node-mig".to_owned(),
+                gpus: vec![mg0, mg1],
+                processes: mig_listed.clone(),
+                host: HostSample {
+                    procs: procs.clone(),
+                    ..HostSample::default()
+                },
+            });
+        }
+        assert!(mig_model.gpu(1).unwrap().is_outlier);
+        assert!(
+            mig_model
+                .alerts()
+                .iter()
+                .any(|a| a.text.contains("GPU1 straggler"))
         );
     }
 }

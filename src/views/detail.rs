@@ -561,7 +561,14 @@ fn format_ecc_and_rows_health(gpu: &GpuState, pal: &Palette) -> ((String, Style)
     (ecc, rows)
 }
 
+fn pcie_cap_for_sample(gpu: &crate::snapshot::GpuSample) -> Option<f64> {
+    let gn = gpu.health.pcie_gen.value()?;
+    let wd = gpu.health.pcie_width.value()?;
+    crate::model::capacity::pcie_capacity_bytes_per_s(gn, wd)
+}
+
 fn build_health_panel_lines(
+    model: &Model,
     gpu: &GpuState,
     show_nvlink: bool,
     iw: usize,
@@ -569,6 +576,7 @@ fn build_health_panel_lines(
 ) -> Vec<CellLine> {
     let text_style = Style::new().fg(pal.text);
     let dim_style = Style::new().fg(pal.dim);
+    let warn_style = Style::new().fg(pal.warn);
     let bad_style = Style::new().fg(pal.bad);
     let bad_bold = bad_style.add_modifier(Modifier::BOLD);
     let val_w = iw.saturating_sub(8);
@@ -584,19 +592,36 @@ fn build_health_panel_lines(
         ("none this session".to_owned(), dim_style)
     };
 
-    let pcie_txt = match (
+    let peer_max_pcie = model
+        .gpus()
+        .iter()
+        .filter_map(|g| pcie_cap_for_sample(&g.latest))
+        .fold(0.0_f64, f64::max);
+    let pcie_degraded = pcie_cap_for_sample(&gpu.latest)
+        .is_some_and(|cap| peer_max_pcie > 0.0 && cap * 1.5 < peer_max_pcie);
+
+    let (pcie_txt, pcie_st) = match (
         gpu.latest.health.pcie_gen.value(),
         gpu.latest.health.pcie_width.value(),
     ) {
         (Some(g), Some(w)) => {
             let repl = gpu.latest.health.pcie_replays.value().unwrap_or(0);
             if repl > 0 {
-                format!("Gen{g} x{w} \u{b7} {repl} repl")
+                (
+                    format!("Gen{g} x{w} \u{b7} {repl} repl"),
+                    if repl >= 10 || pcie_degraded {
+                        warn_style
+                    } else {
+                        dim_style
+                    },
+                )
+            } else if pcie_degraded {
+                (format!("Gen{g} x{w} \u{b7} degraded"), warn_style)
             } else {
-                format!("Gen{g} x{w} \u{2713}")
+                (format!("Gen{g} x{w} \u{2713}"), dim_style)
             }
         }
-        _ => "\u{2013}".to_owned(),
+        _ => ("\u{2013}".to_owned(), dim_style),
     };
 
     let nvlink_txt = if !show_nvlink {
@@ -628,7 +653,7 @@ fn build_health_panel_lines(
         ]),
         CellLine::new(vec![
             CellSpan::new(" PCIe   ", text_style),
-            exact_span(&pcie_txt, val_w, dim_style),
+            exact_span(&pcie_txt, val_w, pcie_st),
         ]),
         CellLine::new(vec![
             CellSpan::new(" NVLink ", text_style),
@@ -765,6 +790,46 @@ fn format_rank_job_label(
 }
 
 #[expect(clippy::cast_precision_loss)]
+fn format_single_job_occupant(job: &crate::model::Job, gpu_index: u32) -> String {
+    let base = if let Some((rank_idx, rank)) = job
+        .ranks
+        .iter()
+        .enumerate()
+        .find(|(_, r)| r.gpus.contains(&gpu_index))
+    {
+        let user = rank
+            .proc_info
+            .as_ref()
+            .and_then(|p| p.user.as_deref())
+            .or(job.user.as_deref())
+            .unwrap_or("?");
+        let gpu_mem: u64 = rank
+            .usages
+            .iter()
+            .filter(|u| u.gpu_index == gpu_index)
+            .fold(0_u64, |acc, u| {
+                acc.saturating_add(u.used_bytes.unwrap_or(0))
+            });
+        let mem_gib = (gpu_mem as f64) / GIB_F64;
+        let label = format_rank_job_label(job, rank_idx, rank);
+        format!(
+            "pid {} \u{b7} {user} \u{b7} {label} \u{b7} {mem_gib:.1} GB",
+            rank.pid
+        )
+    } else {
+        job.label.clone()
+    };
+
+    if let Some(own) = job.stragglers.iter().find(|s| s.gpu_index == gpu_index) {
+        format!(
+            "{base} \u{b7} \u{25c6} straggler ({})",
+            own.summary_clause()
+        )
+    } else {
+        base
+    }
+}
+
 fn describe_gpu_occupant(model: &Model, gpu: &GpuState) -> (String, bool) {
     let Some(snap) = model.latest_snapshot() else {
         return ("idle".to_owned(), true);
@@ -795,38 +860,44 @@ fn describe_gpu_occupant(model: &Model, gpu: &GpuState) -> (String, bool) {
         );
     }
 
-    let job = matching_jobs[0];
-    if let Some((rank_idx, rank)) = job
-        .ranks
-        .iter()
-        .enumerate()
-        .find(|(_, r)| r.gpus.contains(&gpu.index))
-    {
-        let user = rank
-            .proc_info
-            .as_ref()
-            .and_then(|p| p.user.as_deref())
-            .or(job.user.as_deref())
-            .unwrap_or("?");
-        let gpu_mem: u64 = rank
-            .usages
+    let primary = format_single_job_occupant(matching_jobs[0], gpu.index);
+    if matching_jobs.len() > 1 {
+        let extras: Vec<String> = matching_jobs[1..]
             .iter()
-            .filter(|u| u.gpu_index == gpu.index)
-            .fold(0_u64, |acc, u| {
-                acc.saturating_add(u.used_bytes.unwrap_or(0))
-            });
-        let mem_gib = (gpu_mem as f64) / GIB_F64;
-        let label = format_rank_job_label(job, rank_idx, rank);
-        return (
-            format!(
-                "pid {} \u{b7} {user} \u{b7} {label} \u{b7} {mem_gib:.1} GB",
-                rank.pid
-            ),
-            false,
-        );
+            .take(2)
+            .map(|j| format_single_job_occupant(j, gpu.index))
+            .collect();
+        return (format!("{primary} + {}", extras.join(" + ")), false);
     }
 
-    (job.label.clone(), false)
+    (primary, false)
+}
+
+fn render_occupant_footer(ctx: &RenderCtx<'_>, gpu: &GpuState, width: usize) -> CellLine {
+    let pal = ctx.palette;
+    let dim_style = Style::new().fg(pal.dim);
+    let text_style = Style::new().fg(pal.text);
+    let warn_style = Style::new().fg(pal.warn);
+    let (who, is_dim) = describe_gpu_occupant(ctx.model, gpu);
+    let has_own_straggler = ctx
+        .model
+        .job_for_gpu(gpu.index)
+        .is_some_and(|j| j.stragglers.iter().any(|s| s.gpu_index == gpu.index));
+    let who_style = if is_dim {
+        dim_style
+    } else if has_own_straggler {
+        warn_style
+    } else {
+        text_style
+    };
+    if width > 14 {
+        CellLine::new(vec![
+            CellSpan::new(" on this gpu  ", dim_style),
+            exact_span(&who, width - 14, who_style),
+        ])
+    } else {
+        CellLine::new(vec![exact_span(&who, width, who_style)])
+    }
 }
 
 /// Renders a `GPU` detail pane of `pane_height` rows and `width` columns.
@@ -867,7 +938,8 @@ pub(crate) fn render_detail(
             let w3 = width - w1 - w2;
             let clocks = build_clocks_panel_lines(ctx, gpu, w1.saturating_sub(2));
             let pipes = build_pipes_panel_lines(ctx, gpu, w2.saturating_sub(2));
-            let health = build_health_panel_lines(gpu, show_nvlink, w3.saturating_sub(2), &pal);
+            let health =
+                build_health_panel_lines(ctx.model, gpu, show_nvlink, w3.saturating_sub(2), &pal);
             let b1 = ctx.panel_box(
                 &[TitleSegment::keep("clocks & limits", title_bold)],
                 &clocks,
@@ -895,7 +967,8 @@ pub(crate) fn render_detail(
             let w1 = width / 2;
             let w2 = width - w1;
             let clocks = build_clocks_panel_lines(ctx, gpu, w1.saturating_sub(2));
-            let health = build_health_panel_lines(gpu, show_nvlink, w2.saturating_sub(2), &pal);
+            let health =
+                build_health_panel_lines(ctx.model, gpu, show_nvlink, w2.saturating_sub(2), &pal);
             let b1 = ctx.panel_box(
                 &[TitleSegment::keep("clocks & limits", title_bold)],
                 &clocks,
@@ -924,18 +997,7 @@ pub(crate) fn render_detail(
     }
 
     if det.bottom_line > 0 {
-        let dim_style = Style::new().fg(pal.dim);
-        let text_style = Style::new().fg(pal.text);
-        let (who, is_dim) = describe_gpu_occupant(ctx.model, gpu);
-        let who_style = if is_dim { dim_style } else { text_style };
-        if width > 14 {
-            out.push(CellLine::new(vec![
-                CellSpan::new(" on this gpu  ", dim_style),
-                exact_span(&who, width - 14, who_style),
-            ]));
-        } else {
-            out.push(CellLine::new(vec![exact_span(&who, width, who_style)]));
-        }
+        out.push(render_occupant_footer(ctx, gpu, width));
     }
 
     out
@@ -1045,6 +1107,132 @@ mod tests {
         assert_eq!(
             who1,
             "pid 202 \u{b7} alice \u{b7} sglang deepseek-r1 (rank 1) \u{b7} 74.0 GB"
+        );
+    }
+
+    fn build_cotenant_and_degraded_model() -> Model {
+        use crate::snapshot::{Clocks, DcgmStatus, Health, Profiling, Reading};
+
+        let gpus: Vec<GpuSample> = (0..4_u32)
+            .map(|i| GpuSample {
+                index: i,
+                uuid: format!("GPU-{i}"),
+                nvml_visible: true,
+                prof: Profiling {
+                    sm_active: Reading::Value(match i {
+                        1 => 0.54,
+                        2 => 0.0,
+                        _ => 0.86,
+                    }),
+                    tensor: Reading::Value(if i == 2 { 0.0 } else { 0.70 }),
+                    ..Profiling::default()
+                },
+                clocks: Clocks {
+                    sm_mhz: Reading::Value(1980),
+                    sm_max_mhz: Reading::Value(1980),
+                    ..Clocks::default()
+                },
+                health: Health {
+                    pcie_gen: Reading::Value(if i == 1 { 3 } else { 5 }),
+                    pcie_width: Reading::Value(16),
+                    pcie_replays: Reading::Value(0),
+                    ..Health::default()
+                },
+                ..GpuSample::default()
+            })
+            .collect();
+        let mut procs = vec![
+            ProcInfo {
+                pid: 40,
+                ppid: 1,
+                user: Some("alice".into()),
+                comm: "torchrun".into(),
+                cmdline: Some("torchrun train.py".into()),
+                ..ProcInfo::default()
+            },
+            ProcInfo {
+                pid: 90,
+                ppid: 1,
+                user: Some("bob".into()),
+                comm: "python".into(),
+                cmdline: Some("python cotenant.py".into()),
+                ..ProcInfo::default()
+            },
+        ];
+        let mut gprocs = vec![GpuProcess {
+            pid: 90,
+            gpu_uuid: "GPU-0".into(),
+            gpu_instance: None,
+            used_bytes: Some(12 << 30),
+            share: Some(0.4),
+        }];
+        for i in 0..4_u32 {
+            procs.push(ProcInfo {
+                pid: 41 + i,
+                ppid: 40,
+                user: Some("alice".into()),
+                comm: "python".into(),
+                local_rank: Some(i),
+                ..ProcInfo::default()
+            });
+            gprocs.push(GpuProcess {
+                pid: 41 + i,
+                gpu_uuid: format!("GPU-{i}"),
+                gpu_instance: None,
+                used_bytes: Some(30 << 30),
+                share: Some(0.5),
+            });
+        }
+        let mut model = Model::new();
+        model.ingest(Snapshot {
+            dcgm: DcgmStatus::Connected,
+            gpus,
+            processes: ProcessList::Listed(gprocs),
+            host: HostSample {
+                procs,
+                ..HostSample::default()
+            },
+            ..Snapshot::default()
+        });
+        model
+    }
+
+    #[test]
+    fn detail_surfaces_downgraded_pcie_mps_cotenants_and_straggler_footer() {
+        use crate::views::ViewState;
+
+        let model = build_cotenant_and_degraded_model();
+        let (who0, _) = describe_gpu_occupant(&model, model.gpu(0).unwrap());
+        assert!(who0.contains("bob") && who0.contains("90"), "{who0}");
+
+        let st1 = ViewState {
+            selected_gpu: 1,
+            ..ViewState::default()
+        };
+        let mut ctx1 = RenderCtx::new(&model, &st1);
+        let d1 = render_detail(&mut ctx1, 120, 32)
+            .iter()
+            .map(CellLine::plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !d1.contains("Gen3 x16 \u{2713}") && d1.contains("degraded"),
+            "{d1}"
+        );
+
+        let st2 = ViewState {
+            selected_gpu: 2,
+            ..ViewState::default()
+        };
+        let mut ctx2 = RenderCtx::new(&model, &st2);
+        let d2 = render_detail(&mut ctx2, 120, 32)
+            .iter()
+            .map(CellLine::plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            d2.contains("straggler") && d2.contains("rank stalled"),
+            "{d2}"
         );
     }
 }

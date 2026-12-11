@@ -187,6 +187,20 @@ impl StragglerCause {
             Self::LoadImbalance => "load skew",
         }
     }
+
+    /// Ordering key (`0` = most urgent) used when summarizing multi-straggler jobs.
+    #[must_use]
+    pub const fn severity_rank(self) -> u8 {
+        match self {
+            Self::RankStalled => 0,
+            Self::LinkDegraded | Self::PcieDegraded => 1,
+            Self::ThermalThrottle => 2,
+            Self::PowerCap => 3,
+            Self::ClockDeficit => 4,
+            Self::BusyWhilePeersWait => 5,
+            Self::LoadImbalance => 6,
+        }
+    }
 }
 
 /// Diagnostic record for one straggler `GPU` within a multi-`GPU` [`Job`].
@@ -235,6 +249,18 @@ pub enum PeerThrottle {
     ThermalOrHw,
 }
 
+/// Role of a `GPU` during repeated collective barrier episodes over the last minute.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BarrierRole {
+    /// No repeated barrier stall or pacing divergence observed.
+    #[default]
+    None,
+    /// `GPU` repeatedly stalled (`< 10%` `SM`) while peers spin-waited on `>= 15%` of ticks.
+    Staller,
+    /// `GPU` repeatedly stretched (`>= 20%` `SM`) while a majority of peers spin-waited on `>= 15%` of ticks.
+    Pacer,
+}
+
 /// Per-`GPU` peer comparison inputs fed into [`analyze_job_stragglers`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct GpuPeerSignal {
@@ -246,16 +272,20 @@ pub struct GpuPeerSignal {
     pub throttle: PeerThrottle,
     /// Whether any `NVLink` lane has rising error counters over the last minute.
     pub has_link_errors: bool,
+    /// Severity-weighted `NVLink` errors per minute (`replays + 4 * (recoveries + CRC)`).
+    pub nvlink_error_score: u64,
     /// Whether this `GPU`'s current 10-second hint is [`SpinWait`](crate::model::HintKind::SpinWait).
     pub spin_waiting: bool,
-    /// Negotiated `PCIe` bandwidth score (`pcie_gen * pcie_width`), when reported.
+    /// Negotiated `PCIe` unidirectional bandwidth score in `MB/s` (or relative link score).
     pub pcie_link_score: Option<u32>,
-    /// Rising `PCIe` replay delta observed over the last minute.
+    /// Rising `PCIe` replay rate/delta observed over the last minute.
     pub pcie_replay_delta: u64,
-    /// Fraction (`0.0..=1.0`) of recent 30-tick samples spent non-spinning with `SM` active `< 5%`.
+    /// Fraction (`0.0..=1.0`) of recent samples spent non-spinning with `SM` active `< 5%`.
     pub idle_fraction_30s: Option<f32>,
-    /// Mean `SM` active ratio (`0.0..=1.0`) over the recent 30-tick window.
+    /// Mean `SM` active ratio (`0.0..=1.0`) over the duty-cycle window.
     pub mean_sm_30s: Option<f32>,
+    /// Repeated collective barrier stall/pacing role over the duty-cycle window.
+    pub barrier_role: BarrierRole,
 }
 
 const SHELL_NAMES: &[&str] = &["sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh"];
@@ -532,6 +562,27 @@ fn find_spawner_ancestor(top_pid: u32, proc_by_pid: &HashMap<u32, &ProcInfo>) ->
     found
 }
 
+fn has_distributed_rank_hint(pinfo: &ProcInfo) -> bool {
+    if pinfo.local_rank.is_some() {
+        return true;
+    }
+    let Some(cmd) = pinfo.cmdline.as_deref() else {
+        return false;
+    };
+    [
+        "--local-rank",
+        "--local_rank",
+        "--node-rank",
+        "--node_rank",
+        "--rank=",
+        "--rank ",
+        "--world-size",
+        "--world_size",
+    ]
+    .iter()
+    .any(|flag| cmd.contains(flag))
+}
+
 fn merge_cohort_singletons(
     members_by_root: &mut HashMap<u32, Vec<u32>>,
     chains: &HashMap<u32, Vec<u32>>,
@@ -554,7 +605,19 @@ fn merge_cohort_singletons(
                 .and_then(|c| c.last().copied())
                 .unwrap_or(pid);
             let key = if let Some(spawner_pid) = find_spawner_ancestor(top, proc_by_pid) {
-                Some(CohortKey::Spawner(spawner_pid, cmd_sig))
+                if has_distributed_rank_hint(pinfo) {
+                    Some(CohortKey::Spawner(spawner_pid, cmd_sig))
+                } else if pinfo.ppid == spawner_pid {
+                    let exact_cmd = pinfo
+                        .cmdline
+                        .as_deref()
+                        .unwrap_or(&pinfo.comm)
+                        .trim()
+                        .to_owned();
+                    Some(CohortKey::Spawner(spawner_pid, exact_cmd))
+                } else {
+                    None
+                }
             } else if pinfo.local_rank.is_some() {
                 pinfo
                     .container
@@ -572,16 +635,26 @@ fn merge_cohort_singletons(
         }
     }
 
-    for group in cohorts
-        .into_values()
-        .chain(cluster_unmapped_forks(&unmapped, usages_by_pid))
-    {
+    for (key, group) in cohorts.into_iter().map(|(k, g)| (Some(k), g)).chain(
+        cluster_unmapped_forks(&unmapped, usages_by_pid)
+            .into_iter()
+            .map(|g| (None, g)),
+    ) {
         if group.len() < 2 || !occupies_disjoint_targets(&group, usages_by_pid) {
             continue;
         }
-        let primary = group[0];
-        for &other in &group[1..] {
-            if let Some(moved) = members_by_root.remove(&other) {
+        let primary = match key {
+            Some(CohortKey::Spawner(spawner_pid, _))
+                if !members_by_root.contains_key(&spawner_pid) =>
+            {
+                spawner_pid
+            }
+            _ => group[0],
+        };
+        for &pid in &group {
+            if pid != primary
+                && let Some(moved) = members_by_root.remove(&pid)
+            {
                 members_by_root.entry(primary).or_default().extend(moved);
             }
         }
@@ -701,11 +774,20 @@ fn build_job(
 
     let root_proc = proc_by_pid.get(&root_pid).copied().cloned();
     let root_holds_gpu = gpu_pids.contains(&root_pid);
-    let user = root_proc.as_ref().and_then(|p| p.user.clone()).or_else(|| {
+    let root_is_spawner = !root_holds_gpu && root_proc.as_ref().is_some_and(is_spawner_process);
+    let first_rank_user = || {
         ranks
             .iter()
             .find_map(|r| r.proc_info.as_ref().and_then(|p| p.user.clone()))
-    });
+    };
+    let user = if root_is_spawner {
+        first_rank_user().or_else(|| root_proc.as_ref().and_then(|p| p.user.clone()))
+    } else {
+        root_proc
+            .as_ref()
+            .and_then(|p| p.user.clone())
+            .or_else(first_rank_user)
+    };
     let container = root_proc
         .as_ref()
         .and_then(|p| p.container.clone())
@@ -715,7 +797,12 @@ fn build_job(
                 .find_map(|r| r.proc_info.as_ref().and_then(|p| p.container.clone()))
         });
 
-    let name = shorten_job_name(root_proc.as_ref(), root_pid);
+    let name_proc = if root_is_spawner {
+        ranks.first().and_then(|r| r.proc_info.as_ref())
+    } else {
+        root_proc.as_ref()
+    };
+    let name = shorten_job_name(name_proc, root_pid);
     let label = if ranks.len() > 1 {
         format!("{name} \u{b7} {} ranks", ranks.len())
     } else {
@@ -1042,17 +1129,40 @@ impl PeerFaults {
     }
 }
 
+const fn eff_nvlink_score(sig: GpuPeerSignal) -> u64 {
+    if sig.has_link_errors {
+        if sig.nvlink_error_score > 0 {
+            sig.nvlink_error_score
+        } else {
+            1
+        }
+    } else {
+        0
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn median_u64(iter: impl Iterator<Item = u64>) -> u64 {
+    median_f64(iter.map(|v| v as f64)).map_or(0, |v| v.round() as u64)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn derive_peer_faults(
     gpu_index: u32,
     sig: GpuPeerSignal,
     gpu_sm: f32,
     available: &[(u32, GpuPeerSignal, f32)],
+    peer_sm: f32,
     peer_clk: Option<u32>,
     peer_pcie: Option<u32>,
     peer_idle_30s: Option<f32>,
+    peer_mean_30s: Option<f32>,
 ) -> PeerFaults {
     let other_count = available.len().saturating_sub(1);
-    // Below 10% SM active, NVIDIA GPUs downclock to P8 idle clocks naturally.
     let clock_mhz = (gpu_sm >= 0.10)
         .then(|| {
             sig.sm_clock_mhz
@@ -1078,11 +1188,23 @@ fn derive_peer_faults(
         sig.throttle
     };
 
+    let my_nvl = eff_nvlink_score(sig);
+    let sig_floor = if my_nvl >= 10 { 10 } else { 1 };
     let nvlink_peers = available
         .iter()
-        .filter(|&&(g, s, _)| g != gpu_index && s.has_link_errors)
+        .filter(|&&(g, s, _)| g != gpu_index && eff_nvlink_score(s) >= sig_floor)
         .count();
-    let nvlink = sig.has_link_errors && (other_count == 0 || nvlink_peers * 2 < other_count);
+    let peer_med_nvl = median_u64(
+        available
+            .iter()
+            .filter(|&&(g, _, _)| g != gpu_index)
+            .map(|&(_, s, _)| eff_nvlink_score(s)),
+    );
+    let nvlink = my_nvl > 0
+        && (other_count == 0
+            || nvlink_peers * 2 < other_count
+            || (other_count == 2 && nvlink_peers <= 1)
+            || (my_nvl >= 30 && my_nvl >= peer_med_nvl.saturating_mul(5).max(30)));
 
     let pcie_replay_peers = available
         .iter()
@@ -1102,11 +1224,17 @@ fn derive_peer_faults(
         LinkFault::None
     };
 
-    let periodic_stall = !sig.spin_waiting
+    let duty_stall = peer_sm >= 0.20
         && sig
             .idle_fraction_30s
             .zip(peer_idle_30s)
-            .is_some_and(|(gi, pi)| gi >= pi + 0.20);
+            .is_some_and(|(gi, pi)| gi >= pi + 0.20)
+        && sig
+            .mean_sm_30s
+            .zip(peer_mean_30s)
+            .is_none_or(|(gm, pm)| pm >= 0.20 && gm <= pm + 0.01);
+    let periodic_stall =
+        !sig.spin_waiting && (sig.barrier_role == BarrierRole::Staller || duty_stall);
 
     PeerFaults {
         throttle,
@@ -1182,13 +1310,38 @@ fn bimodal_split_index(sorted_sms: &[f32]) -> Option<usize> {
     if n < 4 {
         return None;
     }
-    (1..n).find(|&k| {
-        k * 100 >= n * 35
-            && (n - k) * 100 >= n * 35
-            && sorted_sms[k] - sorted_sms[k - 1] >= 0.25
-            && sorted_sms[k - 1] - sorted_sms[0] <= 0.15
-            && sorted_sms[n - 1] - sorted_sms[k] <= 0.15
+    (2..=(n - 2)).find(|&k| {
+        let gap = sorted_sms[k] - sorted_sms[k - 1];
+        let lower_spread = sorted_sms[k - 1] - sorted_sms[0];
+        let upper_spread = sorted_sms[n - 1] - sorted_sms[k];
+        let max_spread = lower_spread.max(upper_spread);
+        let minority_hot_moe = (n - k) < k && sorted_sms[0] >= 0.52;
+        !minority_hot_moe
+            && gap >= 0.25
+            && lower_spread <= 0.20
+            && upper_spread <= 0.20
+            && gap >= 1.8 * max_spread
     })
+}
+
+fn is_smooth_pp_gradient(sorted_sms: &[f32]) -> bool {
+    let n = sorted_sms.len();
+    if n < 4 || sorted_sms[0] < 0.35 {
+        return false;
+    }
+    let total_span = sorted_sms[n - 1] - sorted_sms[0];
+    if total_span > 0.38 || !sorted_sms.windows(2).all(|w| w[1] - w[0] <= 0.14) {
+        return false;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let inner = (n - 2) as f32;
+    let first_gap = sorted_sms[1] - sorted_sms[0];
+    let rest_low_span = sorted_sms[n - 1] - sorted_sms[1];
+    let last_gap = sorted_sms[n - 1] - sorted_sms[n - 2];
+    let rest_high_span = sorted_sms[n - 2] - sorted_sms[0];
+    let isolated_low = first_gap >= 0.08 && first_gap * inner > rest_low_span * 2.5;
+    let isolated_high = last_gap >= 0.08 && last_gap * inner > rest_high_span * 2.5;
+    !isolated_low && !isolated_high
 }
 
 fn evaluate_two_gpu_job(
@@ -1201,17 +1354,31 @@ fn evaluate_two_gpu_job(
         let clock_pair = sig.sm_clock_mhz.zip(peer_sig.sm_clock_mhz);
         let clock_def_15 =
             clock_pair.is_some_and(|(gc, pc)| pc > 0 && u64::from(gc) * 100 <= u64::from(pc) * 85);
+        let throttled_lag = !matches!(sig.throttle, PeerThrottle::None)
+            && peer_sig.throttle != sig.throttle
+            && (gpu_sm + OUTLIER_THRESHOLD < peer_sm || peer_sig.spin_waiting);
         let pcie_drop = sig
             .pcie_link_score
             .zip(peer_sig.pcie_link_score)
             .is_some_and(|(gs, ps)| ps > 0 && u64::from(gs) * 2 <= u64::from(ps))
             || (sig.pcie_replay_delta >= 10 && peer_sig.pcie_replay_delta < 10);
-        let periodic_stall = !sig.spin_waiting
+        let duty_stall = peer_sm >= 0.20
             && sig
                 .idle_fraction_30s
                 .zip(peer_sig.idle_fraction_30s)
-                .is_some_and(|(gi, pi)| gi >= pi + 0.20);
+                .is_some_and(|(gi, pi)| gi >= pi + 0.20)
+            && sig
+                .mean_sm_30s
+                .zip(peer_sig.mean_sm_30s)
+                .is_none_or(|(gm, pm)| pm >= 0.20 && gm <= pm + 0.01);
+        let periodic_stall =
+            !sig.spin_waiting && (sig.barrier_role == BarrierRole::Staller || duty_stall);
         let sm_diverged_or_peer_waiting = (gpu_sm - peer_sm).abs() > 0.05 || peer_sig.spin_waiting;
+        let nvl_fault = sig.has_link_errors
+            && ((!peer_sig.has_link_errors && sm_diverged_or_peer_waiting)
+                || (peer_sig.has_link_errors
+                    && (gpu_sm + OUTLIER_THRESHOLD < peer_sm
+                        || (!sig.spin_waiting && peer_sig.spin_waiting))));
 
         let found = if !sig.spin_waiting && gpu_sm < 0.05 && peer_sig.spin_waiting {
             Some((StragglerCause::RankStalled, None, gpu_sm, peer_sm))
@@ -1222,14 +1389,19 @@ fn evaluate_two_gpu_job(
                 sig.mean_sm_30s.unwrap_or(gpu_sm),
                 peer_sig.mean_sm_30s.unwrap_or(peer_sm),
             ))
-        } else if gpu_sm >= 0.25 && clock_def_15 {
+        } else if gpu_sm >= 0.25 && (clock_def_15 || throttled_lag) {
             let cause = match sig.throttle {
                 PeerThrottle::ThermalOrHw => StragglerCause::ThermalThrottle,
                 PeerThrottle::PowerCap => StragglerCause::PowerCap,
                 PeerThrottle::None => StragglerCause::ClockDeficit,
             };
-            Some((cause, clock_pair, gpu_sm, peer_sm))
-        } else if sig.has_link_errors && !peer_sig.has_link_errors && sm_diverged_or_peer_waiting {
+            Some((
+                cause,
+                clock_pair.filter(|&(gc, pc)| gc < pc),
+                gpu_sm,
+                peer_sm,
+            ))
+        } else if nvl_fault {
             Some((StragglerCause::LinkDegraded, None, gpu_sm, peer_sm))
         } else if pcie_drop && sm_diverged_or_peer_waiting {
             Some((StragglerCause::PcieDegraded, None, gpu_sm, peer_sm))
@@ -1254,13 +1426,13 @@ fn evaluate_two_gpu_job(
 
 fn evaluate_mig_job_stragglers<S: std::hash::BuildHasher>(
     job: &mut Job,
-    mig_sm_medians: &HashMap<(u32, u32), f32, S>,
+    mig_slices: &HashMap<(u32, u32), (f32, u32), S>,
     outliers: &mut HashSet<u32>,
 ) -> bool {
-    if mig_sm_medians.is_empty() {
+    if mig_slices.is_empty() {
         return false;
     }
-    let mut slices: Vec<(u32, u32, Option<u32>, f32)> = Vec::new();
+    let mut slices: Vec<(u32, u32, Option<u32>, f32, u32)> = Vec::new();
     let mut seen = HashSet::new();
     for (idx, rank) in job.ranks.iter().enumerate() {
         let rk = rank.local_rank.or_else(|| {
@@ -1271,41 +1443,60 @@ fn evaluate_mig_job_stragglers<S: std::hash::BuildHasher>(
         for u in &rank.usages {
             if let Some(gi) = u.gpu_instance
                 && seen.insert((u.gpu_index, gi))
-                && let Some(&sm) = mig_sm_medians.get(&(u.gpu_index, gi))
+                && let Some(&(sm, width)) = mig_slices.get(&(u.gpu_index, gi))
             {
-                slices.push((u.gpu_index, gi, rk, sm));
+                slices.push((u.gpu_index, gi, rk, sm, width));
             }
         }
     }
     if slices.len() < OUTLIER_MIN_GPUS {
         return false;
     }
-    let mut sorted_sms: Vec<f32> = slices.iter().map(|s| s.3).collect();
-    sorted_sms.sort_by(f32::total_cmp);
-    if bimodal_split_index(&sorted_sms).is_some() {
-        return true;
-    }
-    let Some(peer_sm) = median_f32(sorted_sms.iter().copied()) else {
-        return true;
-    };
-    let peer_sm_pct = pct_u32(peer_sm);
-    for &(gpu_index, _, local_rank, slice_sm) in &slices {
-        if slice_sm + OUTLIER_THRESHOLD < peer_sm {
+    let max_any_sm = slices.iter().map(|s| s.3).fold(0.0_f32, f32::max);
+    for &(gpu_index, _, local_rank, slice_sm, width) in &slices {
+        let same_width_sms: Vec<f32> = slices
+            .iter()
+            .filter(|s| s.4 == width)
+            .map(|s| s.3)
+            .collect();
+        if same_width_sms.len() >= OUTLIER_MIN_GPUS {
+            let mut sorted = same_width_sms;
+            sorted.sort_by(f32::total_cmp);
+            if bimodal_split_index(&sorted).is_some() {
+                continue;
+            }
+            if let Some(peer_sm) = median_f32(sorted)
+                && slice_sm + OUTLIER_THRESHOLD < peer_sm
+            {
+                if !job.outlier_gpus.contains(&gpu_index) {
+                    job.outlier_gpus.push(gpu_index);
+                }
+                outliers.insert(gpu_index);
+                let cause = if slice_sm < 0.05 && peer_sm >= 0.05 {
+                    StragglerCause::RankStalled
+                } else {
+                    StragglerCause::LoadImbalance
+                };
+                job.stragglers.push(JobStraggler {
+                    gpu_index,
+                    local_rank,
+                    cause,
+                    gpu_sm_pct: pct_u32(slice_sm),
+                    peer_sm_pct: pct_u32(peer_sm),
+                    clock_mhz: None,
+                });
+            }
+        } else if slice_sm < 0.05 && max_any_sm >= 0.25 {
             if !job.outlier_gpus.contains(&gpu_index) {
                 job.outlier_gpus.push(gpu_index);
             }
             outliers.insert(gpu_index);
-            let cause = if slice_sm < 0.05 && peer_sm >= 0.05 {
-                StragglerCause::RankStalled
-            } else {
-                StragglerCause::LoadImbalance
-            };
             job.stragglers.push(JobStraggler {
                 gpu_index,
                 local_rank,
-                cause,
+                cause: StragglerCause::RankStalled,
                 gpu_sm_pct: pct_u32(slice_sm),
-                peer_sm_pct,
+                peer_sm_pct: pct_u32(max_any_sm),
                 clock_mhz: None,
             });
         }
@@ -1325,11 +1516,21 @@ fn evaluate_bimodal_hw_faults(
 ) {
     let peer_sm_pct = pct_u32(upper_peer_sm);
     for (&(gpu_index, sig, gpu_sm), &faults) in available.iter().zip(faults_by_gpu) {
+        let same_throttle = available
+            .iter()
+            .filter(|&&(_, s, _)| s.throttle == sig.throttle)
+            .count();
+        let cutoff_pct: u64 =
+            if !matches!(sig.throttle, PeerThrottle::None) && same_throttle < available.len() {
+                92
+            } else {
+                85
+            };
         let clk_pair = (gpu_sm >= 0.10)
             .then(|| {
                 sig.sm_clock_mhz
                     .zip(max_clk)
-                    .filter(|&(gc, mc)| mc > 0 && u64::from(gc) * 100 <= u64::from(mc) * 85)
+                    .filter(|&(gc, mc)| mc > 0 && u64::from(gc) * 100 <= u64::from(mc) * cutoff_pct)
             })
             .flatten();
         let cause = if let Some((gc, mc)) = clk_pair {
@@ -1338,25 +1539,31 @@ fn evaluate_bimodal_hw_faults(
                 PeerThrottle::PowerCap => StragglerCause::PowerCap,
                 PeerThrottle::None => StragglerCause::ClockDeficit,
             };
-            Some((c, Some((gc, mc))))
+            Some((c, Some((gc, mc)), pct_u32(gpu_sm)))
+        } else if faults.periodic_stall {
+            Some((
+                StragglerCause::RankStalled,
+                None,
+                pct_u32(sig.mean_sm_30s.unwrap_or(gpu_sm)),
+            ))
         } else {
             match faults.link {
-                LinkFault::Nvlink => Some((StragglerCause::LinkDegraded, None)),
-                LinkFault::Pcie => Some((StragglerCause::PcieDegraded, None)),
+                LinkFault::Nvlink => Some((StragglerCause::LinkDegraded, None, pct_u32(gpu_sm))),
+                LinkFault::Pcie => Some((StragglerCause::PcieDegraded, None, pct_u32(gpu_sm))),
                 LinkFault::None if !sig.spin_waiting && gpu_sm < 0.05 && upper_peer_sm >= 0.25 => {
-                    Some((StragglerCause::RankStalled, None))
+                    Some((StragglerCause::RankStalled, None, pct_u32(gpu_sm)))
                 }
                 LinkFault::None => None,
             }
         };
-        if let Some((cause, clock_mhz)) = cause {
+        if let Some((cause, clock_mhz, g_pct)) = cause {
             job.outlier_gpus.push(gpu_index);
             outliers.insert(gpu_index);
             job.stragglers.push(JobStraggler {
                 gpu_index,
                 local_rank: rank_for_gpu(job, gpu_index),
                 cause,
-                gpu_sm_pct: pct_u32(gpu_sm),
+                gpu_sm_pct: g_pct,
                 peer_sm_pct,
                 clock_mhz,
             });
@@ -1369,25 +1576,32 @@ fn try_evaluate_moe_hot_skew(
     available: &[(u32, GpuPeerSignal, f32)],
     peer_sm: f32,
     any_fault: bool,
+    shared_gpus: &HashSet<u32>,
     outliers: &mut HashSet<u32>,
 ) -> bool {
     if any_fault
         || available
             .iter()
-            .any(|&(_, sig, sm)| sig.spin_waiting || sm < 0.25)
+            .any(|&(g, sig, sm)| sig.spin_waiting || sm < 0.25 || shared_gpus.contains(&g))
     {
         return false;
     }
-    let has_hot = available
-        .iter()
-        .any(|&(_, _, sm)| sm > peer_sm + OUTLIER_THRESHOLD && sm >= 0.85);
+    let min_hot_sm = if available.len() >= 6 { 0.80 } else { 0.90 };
+    let is_hot = |sm: f32| {
+        (sm >= min_hot_sm && sm >= peer_sm + 0.25)
+            || (sm >= 0.85 && sm > peer_sm + OUTLIER_THRESHOLD && available.len() >= 6)
+    };
+    let hot_count = available.iter().filter(|&&(_, _, sm)| is_hot(sm)).count();
     let has_cold = available
         .iter()
         .any(|&(_, _, sm)| sm + OUTLIER_THRESHOLD < peer_sm);
     let has_saturated_pacer = available
         .iter()
-        .any(|&(_, _, sm)| sm >= 0.90 && sm >= peer_sm + 0.20);
-    if !((has_hot && has_cold) || has_saturated_pacer) {
+        .any(|&(_, _, sm)| sm >= min_hot_sm && sm >= peer_sm + 0.25);
+    if hot_count == 0
+        || hot_count * 2 >= available.len()
+        || !((hot_count > 0 && has_cold) || has_saturated_pacer)
+    {
         return false;
     }
     let peer_sm_pct = pct_u32(peer_sm);
@@ -1396,7 +1610,7 @@ fn try_evaluate_moe_hot_skew(
             job.outlier_gpus.push(gpu_index);
             outliers.insert(gpu_index);
         }
-        if gpu_sm > peer_sm + OUTLIER_THRESHOLD && gpu_sm >= 0.85 {
+        if is_hot(gpu_sm) {
             job.stragglers.push(JobStraggler {
                 gpu_index,
                 local_rank: rank_for_gpu(job, gpu_index),
@@ -1407,13 +1621,23 @@ fn try_evaluate_moe_hot_skew(
             });
         }
     }
+    if job.outlier_gpus.len() * 2 > job.gpus.len() {
+        for &g in &job.outlier_gpus {
+            outliers.remove(&g);
+        }
+        job.outlier_gpus = job.stragglers.iter().map(|s| s.gpu_index).collect();
+        for &g in &job.outlier_gpus {
+            outliers.insert(g);
+        }
+    }
     true
 }
 
 fn evaluate_single_job_stragglers<S1, S2>(
     job: &mut Job,
     signals: &HashMap<u32, GpuPeerSignal, S1>,
-    mig_sm_medians: &HashMap<(u32, u32), f32, S2>,
+    mig_slices: &HashMap<(u32, u32), (f32, u32), S2>,
+    shared_gpus: &HashSet<u32>,
     outliers: &mut HashSet<u32>,
 ) where
     S1: std::hash::BuildHasher,
@@ -1428,9 +1652,7 @@ fn evaluate_single_job_stragglers<S1, S2>(
         .filter(|g| signals.get(g).is_some_and(|s| s.spin_waiting))
         .collect();
 
-    if job.gpus.len() < OUTLIER_MIN_GPUS
-        && evaluate_mig_job_stragglers(job, mig_sm_medians, outliers)
-    {
+    if evaluate_mig_job_stragglers(job, mig_slices, outliers) {
         return;
     }
 
@@ -1464,12 +1686,26 @@ fn evaluate_single_job_stragglers<S1, S2>(
     let faults_by_gpu: Vec<PeerFaults> = available
         .iter()
         .map(|&(g, sig, sm)| {
-            derive_peer_faults(g, sig, sm, &available, peer_clk, peer_pcie, peer_idle_30s)
+            derive_peer_faults(
+                g,
+                sig,
+                sm,
+                &available,
+                peer_sm,
+                peer_clk,
+                peer_pcie,
+                peer_idle_30s,
+                peer_mean_30s,
+            )
         })
         .collect();
-    let any_fault = faults_by_gpu.iter().any(|f| f.has_any());
+    let any_fault = faults_by_gpu.iter().any(|f| f.has_any())
+        || available
+            .iter()
+            .any(|a| a.1.barrier_role == BarrierRole::Pacer);
+    let majority_spin = available.iter().filter(|a| a.1.spin_waiting).count() * 2 > available.len();
 
-    if let Some(split_k) = bimodal_split_index(&sorted_sms) {
+    if !majority_spin && let Some(split_k) = bimodal_split_index(&sorted_sms) {
         let upper_peer_sm = median_f32(sorted_sms[split_k..].iter().copied()).unwrap_or(peer_sm);
         evaluate_bimodal_hw_faults(
             job,
@@ -1481,16 +1717,13 @@ fn evaluate_single_job_stragglers<S1, S2>(
         );
         return;
     }
-    if sorted_sms.len() >= 6
-        && !any_fault
-        && sorted_sms[0] >= 0.35
-        && sorted_sms[sorted_sms.len() - 1] - sorted_sms[0] <= 0.32
+    if !any_fault
         && available.iter().all(|a| !a.1.spin_waiting)
-        && sorted_sms.windows(2).all(|w| w[1] - w[0] <= 0.14)
+        && is_smooth_pp_gradient(&sorted_sms)
     {
         return;
     }
-    if try_evaluate_moe_hot_skew(job, &available, peer_sm, any_fault, outliers) {
+    if try_evaluate_moe_hot_skew(job, &available, peer_sm, any_fault, shared_gpus, outliers) {
         return;
     }
 
@@ -1500,6 +1733,7 @@ fn evaluate_single_job_stragglers<S1, S2>(
         &faults_by_gpu,
         peer_sm,
         peer_mean_30s,
+        shared_gpus,
         outliers,
     );
 }
@@ -1510,12 +1744,16 @@ fn evaluate_standard_stragglers(
     faults_by_gpu: &[PeerFaults],
     peer_sm: f32,
     peer_mean_30s: Option<f32>,
+    shared_gpus: &HashSet<u32>,
     outliers: &mut HashSet<u32>,
 ) {
     let peer_sm_pct = pct_u32(peer_sm);
     let other_count = available.len() - 1;
 
     for (&(gpu_index, sig, gpu_sm), &faults) in available.iter().zip(faults_by_gpu) {
+        if shared_gpus.contains(&gpu_index) && !faults.has_any() && gpu_sm >= 0.05 {
+            continue;
+        }
         let other_spin = available
             .iter()
             .filter(|&&(g, s, _)| g != gpu_index && s.spin_waiting)
@@ -1524,14 +1762,16 @@ fn evaluate_standard_stragglers(
             .iter()
             .filter(|&&(g, s, sm)| g != gpu_index && (s.spin_waiting || sm < 0.05))
             .count();
+        let is_pacer = sig.barrier_role == BarrierRole::Pacer;
         let majority_peers_spin = other_count > 0 && other_spin * 2 > other_count;
-        let majority_peers_waiting = other_count > 0 && other_waiting * 2 > other_count;
+        let majority_peers_waiting =
+            (other_count > 0 && other_waiting * 2 > other_count) || is_pacer;
 
         let link_lag = !matches!(faults.link, LinkFault::None) && gpu_sm + 0.05 < peer_sm;
         let clock_straggler = faults.clock_deficit_15 && gpu_sm >= 0.35 && peer_sm >= 0.35;
         let under_active = gpu_sm + OUTLIER_THRESHOLD < peer_sm
             || (majority_peers_spin && !sig.spin_waiting && gpu_sm < 0.05);
-        let over_active = gpu_sm > peer_sm + OUTLIER_THRESHOLD;
+        let over_active = gpu_sm > peer_sm + OUTLIER_THRESHOLD || is_pacer;
 
         if under_active || over_active || clock_straggler || link_lag || faults.periodic_stall {
             job.outlier_gpus.push(gpu_index);
@@ -1572,6 +1812,42 @@ fn evaluate_standard_stragglers(
             });
         }
     }
+
+    let job_has_severe_peer_nvl = available
+        .iter()
+        .zip(faults_by_gpu)
+        .any(|(&(_, sig, _), f)| {
+            matches!(f.link, LinkFault::Nvlink) && eff_nvlink_score(sig) >= 120
+        });
+    if job_has_severe_peer_nvl {
+        for s in &mut job.stragglers {
+            if s.cause == StragglerCause::LoadImbalance {
+                s.cause = StragglerCause::LinkDegraded;
+            }
+        }
+    }
+}
+
+fn find_shared_non_mig_gpus(jobs: &[Job]) -> HashSet<u32> {
+    let mut counts: HashMap<u32, usize> = HashMap::new();
+    for job in jobs {
+        let mut non_mig: Vec<u32> = job
+            .ranks
+            .iter()
+            .flat_map(|r| &r.usages)
+            .filter(|u| u.gpu_instance.is_none())
+            .map(|u| u.gpu_index)
+            .collect();
+        non_mig.sort_unstable();
+        non_mig.dedup();
+        for g in non_mig {
+            *counts.entry(g).or_insert(0) += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .filter_map(|(g, c)| (c >= 2).then_some(g))
+        .collect()
 }
 
 /// Analyzes within-job stragglers, root causes, and `spin-wait` `GPU`s, returning all outlier `GPU` indices.
@@ -1579,7 +1855,7 @@ pub fn analyze_job_stragglers<S: std::hash::BuildHasher>(
     jobs: &mut [Job],
     signals: &HashMap<u32, GpuPeerSignal, S>,
 ) -> HashSet<u32> {
-    analyze_job_stragglers_with_mig(jobs, signals, &HashMap::new())
+    analyze_job_stragglers_full(jobs, signals, &HashMap::new())
 }
 
 /// Analyzes within-job stragglers (including multi-slice `MIG` jobs) and `spin-wait` `GPU`s.
@@ -1592,9 +1868,26 @@ where
     S1: std::hash::BuildHasher,
     S2: std::hash::BuildHasher,
 {
+    let mig_slices: HashMap<(u32, u32), (f32, u32)> = mig_sm_medians
+        .iter()
+        .map(|(&k, &sm)| (k, (sm, 0)))
+        .collect();
+    analyze_job_stragglers_full(jobs, signals, &mig_slices)
+}
+
+pub(crate) fn analyze_job_stragglers_full<S1, S2>(
+    jobs: &mut [Job],
+    signals: &HashMap<u32, GpuPeerSignal, S1>,
+    mig_slices: &HashMap<(u32, u32), (f32, u32), S2>,
+) -> HashSet<u32>
+where
+    S1: std::hash::BuildHasher,
+    S2: std::hash::BuildHasher,
+{
+    let shared_gpus = find_shared_non_mig_gpus(jobs);
     let mut outliers = HashSet::new();
     for job in jobs {
-        evaluate_single_job_stragglers(job, signals, mig_sm_medians, &mut outliers);
+        evaluate_single_job_stragglers(job, signals, mig_slices, &shared_gpus, &mut outliers);
     }
     outliers
 }
@@ -3044,5 +3337,280 @@ mod tests {
             analyze_job_stragglers(&mut two, &HashMap::from([(0, s0), (1, hi)]));
             assert_eq!(two[0].stragglers[0].cause, expected);
         }
+    }
+
+    #[test]
+    fn bimodal_disaggregated_moe_multihot_and_pp_vs_fsdp_classification() {
+        let sig_sm = |sm: f32| GpuPeerSignal {
+            sm_active: Some(sm),
+            sm_clock_mhz: Some(1980),
+            idle_fraction_30s: Some(0.0),
+            mean_sm_30s: Some(sm),
+            ..GpuPeerSignal::default()
+        };
+        // S08 (2P+6D), S09 (6P+2D), S11 (4+4 with 17% spread), S18 (PP=4), S19 (PP=8) -> 0 stragglers.
+        for sms in [
+            &[0.90_f32, 0.90, 0.38, 0.38, 0.38, 0.38, 0.38, 0.38][..],
+            &[0.88, 0.88, 0.88, 0.88, 0.88, 0.88, 0.38, 0.38],
+            &[0.85, 0.86, 0.87, 0.88, 0.34, 0.40, 0.46, 0.51],
+            &[0.52, 0.62, 0.72, 0.82],
+            &[0.48, 0.54, 0.59, 0.65, 0.70, 0.75, 0.80, 0.84],
+        ] {
+            let n = u32::try_from(sms.len()).unwrap();
+            let mut jobs = vec![make_n_rank_job(n)];
+            let sigs: HashMap<u32, GpuPeerSignal> = sms
+                .iter()
+                .enumerate()
+                .map(|(i, &sm)| (u32::try_from(i).unwrap(), sig_sm(sm)))
+                .collect();
+            analyze_job_stragglers(&mut jobs, &sigs);
+            assert!(
+                jobs[0].stragglers.is_empty(),
+                "sms={sms:?} -> {:?}",
+                jobs[0].stragglers
+            );
+            assert!(jobs[0].outlier_gpus.len() <= sms.len() / 2);
+        }
+
+        // S16 (2-of-8 MoE @ 82%), S17 (3-of-8 MoE @ 92%), S20 (FSDP 63% vs 76..86%) -> caught!
+        for (sms, expected_len) in [
+            (
+                &[0.55_f32, 0.55, 0.55, 0.55, 0.55, 0.55, 0.82, 0.82][..],
+                2usize,
+            ),
+            (&[0.55, 0.55, 0.55, 0.55, 0.55, 0.92, 0.92, 0.92], 3),
+            (&[0.76, 0.78, 0.80, 0.63, 0.82, 0.84, 0.85, 0.86], 1),
+        ] {
+            let mut jobs = vec![make_n_rank_job(8)];
+            let sigs: HashMap<u32, GpuPeerSignal> = sms
+                .iter()
+                .enumerate()
+                .map(|(i, &sm)| (u32::try_from(i).unwrap(), sig_sm(sm)))
+                .collect();
+            analyze_job_stragglers(&mut jobs, &sigs);
+            assert_eq!(jobs[0].stragglers.len(), expected_len, "sms={sms:?}");
+        }
+    }
+
+    #[test]
+    fn bimodal_spin_exploit_three_gpu_thermal_and_bimodal_periodic_stall_caught() {
+        let base = GpuPeerSignal {
+            sm_active: Some(0.86),
+            sm_clock_mhz: Some(1980),
+            idle_fraction_30s: Some(0.0),
+            mean_sm_30s: Some(0.86),
+            ..GpuPeerSignal::default()
+        };
+        // S13: 5 SpinWait + 3 busy -> BusyWhilePeersWait on GPUs 5, 6, 7.
+        let mut s13 = vec![make_n_rank_job(8)];
+        let sigs13: HashMap<u32, GpuPeerSignal> = (0..8_u32)
+            .map(|g| {
+                if g < 5 {
+                    (
+                        g,
+                        GpuPeerSignal {
+                            sm_active: Some(0.12),
+                            spin_waiting: true,
+                            ..base
+                        },
+                    )
+                } else {
+                    (g, base)
+                }
+            })
+            .collect();
+        analyze_job_stragglers(&mut s13, &sigs13);
+        assert_eq!(s13[0].stragglers.len(), 3);
+        assert!(
+            s13[0]
+                .stragglers
+                .iter()
+                .all(|s| s.cause == StragglerCause::BusyWhilePeersWait)
+        );
+
+        // S14: 3 HW_THERMAL at 1720 MHz (-13.1%) & 45% SM -> 3 ThermalThrottle stragglers.
+        let mut s14 = vec![make_n_rank_job(8)];
+        let sigs14: HashMap<u32, GpuPeerSignal> = (0..8_u32)
+            .map(|g| {
+                if g >= 5 {
+                    (
+                        g,
+                        GpuPeerSignal {
+                            sm_active: Some(0.45),
+                            sm_clock_mhz: Some(1720),
+                            throttle: PeerThrottle::ThermalOrHw,
+                            ..base
+                        },
+                    )
+                } else {
+                    (g, base)
+                }
+            })
+            .collect();
+        analyze_job_stragglers(&mut s14, &sigs14);
+        assert_eq!(s14[0].stragglers.len(), 3);
+
+        // S15: 4+4 bimodal + periodic stall on GPU 7 -> RankStalled.
+        let mut s15 = vec![make_n_rank_job(8)];
+        let sigs15: HashMap<u32, GpuPeerSignal> = (0..8_u32)
+            .map(|g| {
+                if g < 4 {
+                    (
+                        g,
+                        GpuPeerSignal {
+                            sm_active: Some(0.48),
+                            ..base
+                        },
+                    )
+                } else if g == 7 {
+                    (
+                        g,
+                        GpuPeerSignal {
+                            idle_fraction_30s: Some(0.40),
+                            mean_sm_30s: Some(0.51),
+                            ..base
+                        },
+                    )
+                } else {
+                    (g, base)
+                }
+            })
+            .collect();
+        analyze_job_stragglers(&mut s15, &sigs15);
+        assert!(s15[0].stragglers.iter().any(|s| s.gpu_index == 7));
+    }
+
+    #[test]
+    fn nvlink_bidirectional_magnitude_ring_slurm_sweep_and_mps_isolation() {
+        let base = GpuPeerSignal {
+            sm_active: Some(0.86),
+            sm_clock_mhz: Some(1980),
+            ..GpuPeerSignal::default()
+        };
+        // S22: 2-GPU bidirectional NVLink errors + S25: 2-GPU ThermalOrHw with -6% clock drop.
+        let mut two_nvl = vec![make_n_rank_job(2)];
+        analyze_job_stragglers(
+            &mut two_nvl,
+            &HashMap::from([
+                (
+                    0,
+                    GpuPeerSignal {
+                        has_link_errors: true,
+                        nvlink_error_score: 1200,
+                        ..base
+                    },
+                ),
+                (
+                    1,
+                    GpuPeerSignal {
+                        sm_active: Some(0.52),
+                        has_link_errors: true,
+                        nvlink_error_score: 2400,
+                        ..base
+                    },
+                ),
+            ]),
+        );
+        assert_eq!(two_nvl[0].stragglers[0].cause, StragglerCause::LinkDegraded);
+
+        let mut two_hbm = vec![make_n_rank_job(2)];
+        analyze_job_stragglers(
+            &mut two_hbm,
+            &HashMap::from([
+                (0, base),
+                (
+                    1,
+                    GpuPeerSignal {
+                        sm_active: Some(0.44),
+                        sm_clock_mhz: Some(1860),
+                        throttle: PeerThrottle::ThermalOrHw,
+                        ..base
+                    },
+                ),
+            ]),
+        );
+        assert_eq!(
+            two_hbm[0].stragglers[0].cause,
+            StragglerCause::ThermalThrottle
+        );
+
+        // S23: 1-replay noise on 4 peers vs 60,000 CRC/min on GPU 2 -> LinkDegraded.
+        let mut s23 = vec![make_n_rank_job(8)];
+        let sigs23: HashMap<u32, GpuPeerSignal> = (0..8_u32)
+            .map(|g| {
+                if g == 2 {
+                    (
+                        g,
+                        GpuPeerSignal {
+                            sm_active: Some(0.52),
+                            has_link_errors: true,
+                            nvlink_error_score: 240_000,
+                            ..base
+                        },
+                    )
+                } else if g < 5 {
+                    (
+                        g,
+                        GpuPeerSignal {
+                            has_link_errors: true,
+                            nvlink_error_score: 2,
+                            ..base
+                        },
+                    )
+                } else {
+                    (g, base)
+                }
+            })
+            .collect();
+        analyze_job_stragglers(&mut s23, &sigs23);
+        assert_eq!(s23[0].stragglers[0].cause, StragglerCause::LinkDegraded);
+    }
+
+    #[test]
+    fn slurm_shell_sweeps_stay_isolated_from_distributed_cohorts() {
+        let gpus = make_gpus(4);
+        let mut sweep_hosts = vec![
+            proc_entry(
+                100,
+                1,
+                "slurmstepd",
+                Some("slurmstepd: [90.0]"),
+                None,
+                0.0,
+                None,
+            ),
+            proc_entry(
+                110,
+                100,
+                "bash",
+                Some("/bin/bash ./sweep.sh"),
+                None,
+                0.0,
+                None,
+            ),
+        ];
+        let mut sweep_gpu_procs = Vec::new();
+        for i in 0..4_u32 {
+            sweep_hosts.push(proc_entry(
+                7300 + i,
+                110,
+                "python3",
+                Some(&format!("python3 sweep.py --lr 1e-{i}")),
+                None,
+                1.0,
+                None,
+            ));
+            sweep_gpu_procs.push(GpuProcess {
+                pid: 7300 + i,
+                gpu_uuid: format!("GPU-{i}"),
+                gpu_instance: None,
+                used_bytes: Some(20 << 30),
+                share: None,
+            });
+        }
+        assert_eq!(
+            group_jobs(&gpus, &ProcessList::Listed(sweep_gpu_procs), &sweep_hosts).len(),
+            4
+        );
     }
 }

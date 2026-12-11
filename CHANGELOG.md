@@ -10,6 +10,16 @@ The format is based on [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+## [0.1.0-alpha.3] - 2026-12-11
+
+### Fixed
+
+- NVLink per-link speed falls back to `NVML_FI_DEV_NVLINK_GET_SPEED` when `NVML_FI_DEV_NVLINK_SPEED_MBPS_COMMON` returns `NotSupported` (such as on H100 with driver 580+), restoring NVLink utilization percentages and peak bandwidth headings across `Overview`, `Links`, `Detail`, and `Why`.
+- PCIe switch grouping keys on the top-level upstream bridge below the CPU root port (`bdfs[1]`), keeping GPUs and InfiniBand HCAs under multi-tier switches (such as Broadcom `PEX890xx` on HGX H100) in one `PXB` switch group, omitting trailing dashes when a switch has no NICs, and falling back to compact `→` notation before truncating long NIC names.
+- Job grouping stops its ancestor walk at Slurm and container supervisors (`slurmstepd`, `srun`, `enroot`, `apptainer`, `singularity`), preserves known ML launcher parents (`vllm`, `sglang`, `torchrun`, `deepspeed`, `accelerate`) on single-GPU jobs, shortens `sglang` (`--model-path`), `llama-server` (`-m`), and `accelerate launch` command lines accurately across boolean flags, and shows the worker title or rank on `Detail`'s `on this gpu` line.
+- `Processes` always keeps a one-cell gap after `PID` and adds wider column steps for 7-digit Linux PIDs and longer user names.
+- `Overview`'s host panel groups mixed NIC link speeds (for example `8×400G + 1×200G`) instead of multiplying the interface count by the first NIC's rate.
+
 ## [0.1.0-alpha.2] - 2026-12-10
 
 ### Added
@@ -37,6 +47,7 @@ The format is based on [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.
 - The repository foundation: build tooling, continuous integration, license, contribution and security documents.
 - `smtop doctor`, which prints a node report to attach to bug reports.
 
-[Unreleased]: https://github.com/abhiksark/smtop/compare/v0.1.0-alpha.2...HEAD
+[Unreleased]: https://github.com/abhiksark/smtop/compare/v0.1.0-alpha.3...HEAD
+[0.1.0-alpha.3]: https://github.com/abhiksark/smtop/compare/v0.1.0-alpha.2...v0.1.0-alpha.3
 [0.1.0-alpha.2]: https://github.com/abhiksark/smtop/compare/v0.1.0-alpha.1...v0.1.0-alpha.2
 [0.1.0-alpha.1]: https://github.com/abhiksark/smtop/releases/tag/v0.1.0-alpha.1

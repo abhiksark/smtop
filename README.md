@@ -29,7 +29,12 @@ smtop reads the profiling counters exposed by NVIDIA DCGM 4 together with NVML a
 - PCIe, NVLink (aggregate and per-link throughput and error rates), and host InfiniBand/Ethernet NIC traffic
 - clocks, throttle reasons, power, temperatures, ECC, row remaps, and XID events
 
-It presents 10 minutes of rolling history per GPU, per MIG slice, and per grouped multi-rank job (such as `torchrun` or `vLLM`), alongside plain-language bottleneck hints backed by 10-second medians, within-job straggler markers (`◆`), and rolling alerts.
+It presents 10 minutes of rolling history per GPU, per MIG slice, and per grouped multi-rank job (such as `torchrun` or `vLLM`), alongside plain-language bottleneck hints backed by 10-second medians and rolling alerts.
+
+For multi-rank workloads, smtop also flags stragglers and collective barrier stalls:
+
+- within-job straggler attribution (`◆`) compares ranks across jobs spanning 3 or more GPUs against their peer median, flagging diverging GPUs and reporting the likely cause (power-cap or thermal clock throttling with GPU vs. peer MHz, clock deficit, rising NVLink errors, host/CPU rank stall, a rank staying busy while peers wait, or load skew) in **Overview**, **Why** (`?`), and sustained alerts
+- collective barrier `spin-wait` detection catches GPUs where SMs remain active (`>= 5%`, often shown as 100% utilization by `nvidia-smi`) while tensor, FP-pipe, HBM, NVLink, and PCIe traffic all stay below 1% during a barrier wait
 
 ## Usage
 
@@ -73,7 +78,7 @@ If you run `smtop doctor` to report a problem, check the output before sharing i
 | `↑` `↓` or `k` `j` (or scroll) | Select a GPU (job-level graphs and notes follow the selected GPU's job). |
 | `Enter` (or double-click row) | Open **GPU detail** (braille history graphs, clocks and throttle reasons, compute pipes, health). |
 | `Esc` | Go back in the view stack. |
-| `?` | Toggle **Why**, showing the matched rule and 10-second median numbers behind the selected GPU's hint. |
+| `?` | Toggle **Why**, showing the matched rule, 10-second median numbers, and within-job peer comparison behind the selected GPU's hint. |
 | `a` (or click `+N more`) | Toggle **Alerts**, listing active and 60-second retained alerts in full sentences. |
 | `m` (or click Timeline metric) | Cycle the **Timeline** heat-strip metric (`SM active`, `Tensor`, `HBM bw`, `NVLink`, `Power`). |
 | `Space` | Pause the display while background sampling continues; unpausing jumps to the latest sample. |

@@ -31,12 +31,12 @@ jobs:
           persist-credentials: false
       - name: Trust the container checkout
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      - name: Install the pinned toolchain
-        run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
-          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
-          echo "${cargo_home}/bin" >> "$GITHUB_PATH"
-          "${cargo_home}/bin/rustup" toolchain install --profile minimal
+      - id: pin
+        name: Read pinned toolchain
+        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ steps.pin.outputs.channel }}
       - name: Build
         run: |
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
@@ -66,13 +66,48 @@ jobs:
           name: dist
           path: dist/
           if-no-files-found: error
-      - if: github.event_name == 'push'
+      - id: attest
+        if: github.event_name == 'push'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*.tar.gz
+      - name: Attach provenance bundle to release assets
+        if: github.event_name == 'push'
+        run: |
+          cp "${{ steps.attest.outputs.bundle-path }}" \
+            "dist/smtop-${RELEASE_TAG}-x86_64-unknown-linux-gnu.tar.gz.sigstore.json"
       - if: github.event_name == 'push'
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           files: dist/*
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
+  publish-crate:
+    name: publish-crate
+    needs: [release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: pin
+        name: Read pinned toolchain
+        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ steps.pin.outputs.channel }}
+      - name: Dry-run crate publish
+        if: github.event_name != 'push'
+        run: cargo publish --dry-run --locked --package smtop
+      - id: auth
+        name: Authenticate with crates.io
+        if: github.event_name == 'push'
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish to crates.io
+        if: github.event_name == 'push'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked --package smtop

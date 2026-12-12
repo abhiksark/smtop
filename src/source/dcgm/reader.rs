@@ -896,7 +896,6 @@ fn build_nvlink_samples(
 
     let get_gpu = |field: u16| by_key.get(&(sys::DCGM_FE_GPU, gpu_id, field)).copied();
     let mut links = Vec::with_capacity(NVLINK_LINK_FIELDS.len());
-    let mut any_per_link_supported = false;
 
     for lf in &NVLINK_LINK_FIELDS {
         let out_sup = supported_prof.contains(&lf.tx_bytes);
@@ -925,7 +924,6 @@ fn build_nvlink_samples(
             || matches!(replay_errors, Reading::Value(_))
             || matches!(recovery_errors, Reading::Value(_));
         if link_supported {
-            any_per_link_supported = true;
             links.push(LinkSample {
                 link: lf.link,
                 tx_bytes_per_s: lane_out,
@@ -936,10 +934,6 @@ fn build_nvlink_samples(
                 recovery_errors,
             });
         }
-    }
-
-    if !any_per_link_supported {
-        return (Reading::Unsupported, Reading::Unsupported, Vec::new());
     }
 
     let total_out = prof_rate_reading(
@@ -1944,5 +1938,29 @@ mod tests {
         let (status, gpus) = reader.sample_at(t0 + Duration::from_secs(1));
         assert_eq!(status, DcgmStatus::Connected);
         assert_eq!(gpus[0].migs[0].prof.sm_active, Reading::Value(0.4));
+    }
+
+    #[test]
+    fn aggregate_nvlink_rates_are_independent_of_lane_support() {
+        let tx = Value::Int(12_000_000_000);
+        let rx = Value::Float(0.0);
+        let by_key = HashMap::from([
+            ((sys::DCGM_FE_GPU, 0, FI_PROF_NVLINK_TX_BYTES), &tx),
+            ((sys::DCGM_FE_GPU, 0, FI_PROF_NVLINK_RX_BYTES), &rx),
+        ]);
+        let mut supported = HashSet::from([FI_PROF_NVLINK_TX_BYTES]);
+        let (out, input, links) = build_nvlink_samples(0, 2, &by_key, &supported, true, true);
+        assert!(links.is_empty());
+        assert_eq!(out, Reading::Value(12_000_000_000.0));
+        assert_eq!(input, Reading::Unsupported);
+        supported.insert(FI_PROF_NVLINK_RX_BYTES);
+        assert_eq!(
+            build_nvlink_samples(0, 2, &by_key, &supported, true, true).1,
+            Reading::Value(0.0)
+        );
+        assert_eq!(
+            build_nvlink_samples(0, 2, &by_key, &supported, false, false).0,
+            Reading::Blank
+        );
     }
 }

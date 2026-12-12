@@ -558,7 +558,10 @@ impl Model {
     pub fn has_nvlink(&self) -> bool {
         self.gpus.len() > 1
             && self.gpus.iter().any(|g| {
-                g.capacity.nvlink_capacity_bytes_per_s.is_some() || !g.latest.links.is_empty()
+                g.capacity.nvlink_capacity_bytes_per_s.is_some()
+                    || !g.latest.links.is_empty()
+                    || g.latest.nvlink_tx_bytes_per_s.value().is_some()
+                    || g.latest.nvlink_rx_bytes_per_s.value().is_some()
             })
     }
 
@@ -1490,6 +1493,21 @@ mod tests {
             m = m.next(true);
         }
         assert_eq!(TimelineMetric::Hbm.next(false), TimelineMetric::Power);
+    }
+
+    #[test]
+    fn aggregate_nvlink_traffic_is_visible_without_lane_or_capacity_data() {
+        let mut model = Model::new();
+        let mut gpus = vec![base_gpu(0), base_gpu(1)];
+        for gpu in &mut gpus {
+            gpu.caps = Capacity::default();
+            gpu.links.clear();
+        }
+        model.ingest(Snapshot {
+            gpus,
+            ..Snapshot::default()
+        });
+        assert!(model.has_nvlink());
     }
 
     #[test]

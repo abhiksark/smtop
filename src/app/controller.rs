@@ -267,12 +267,13 @@ impl App {
     fn step_selection(&mut self, forward: bool) {
         if self.state.view == ViewId::Alerts {
             let count = self.displayed_model().alerts().len();
+            let selected = self.state.selected_alert.min(count.saturating_sub(1));
             if count == 0 {
                 self.state.selected_alert = 0;
             } else if forward {
-                self.state.selected_alert = (self.state.selected_alert % count + 1) % count;
+                self.state.selected_alert = (selected + 1) % count;
             } else {
-                self.state.selected_alert = (self.state.selected_alert % count + count - 1) % count;
+                self.state.selected_alert = (selected + count - 1) % count;
             }
             return;
         }
@@ -341,7 +342,7 @@ mod tests {
     use crate::cli::Scenario;
     use crate::layout::ViewId;
     use crate::model::TimelineMetric;
-    use crate::snapshot::{DcgmStatus, GpuSample, Reading};
+    use crate::snapshot::{DcgmStatus, GpuSample, Health, Reading};
     use crate::source::Source;
     use crate::source::demo::{DemoConfig, DemoSource};
     use crate::ui::HitTarget;
@@ -764,6 +765,13 @@ mod tests {
 
     #[test]
     fn alerts_view_steps_selected_alert_and_opens_its_gpu_on_enter() {
+        let marker_row = |app: &mut App| {
+            app.render(120, 30, String::new())
+                .lines
+                .iter()
+                .position(|line| line.plain_text().contains("▸▲"))
+                .unwrap()
+        };
         let (mut app, _) = warmed_app(Scenario::Train, 8, 70);
         assert!(!app.displayed_model().alerts().is_empty());
         let first_gpu = app.displayed_model().alerts()[0].gpu_index;
@@ -773,9 +781,11 @@ mod tests {
         app.handle_key(key_press(KeyCode::Char('a')));
         assert_eq!(app.state().view, ViewId::Alerts);
         assert_eq!(app.state().selected_alert, 0);
+        let first_row = marker_row(&mut app);
 
         app.handle_key(key_press(KeyCode::Down));
         assert_eq!(app.state().selected_alert, 1);
+        assert!(marker_row(&mut app) > first_row);
         app.handle_key(key_press(KeyCode::Enter));
         assert_eq!(app.state().view, ViewId::Detail);
         assert_eq!(app.state().selected_gpu, second_gpu);
@@ -786,5 +796,62 @@ mod tests {
         app.handle_key(key_press(KeyCode::Enter));
         assert_eq!(app.state().view, ViewId::Detail);
         assert_eq!(app.state().selected_gpu, first_gpu);
+    }
+
+    #[test]
+    fn wrapped_alerts_keep_the_selection_visible_and_clickable() {
+        let mut app = App::default();
+        app.ingest(Snapshot {
+            gpus: (0..8)
+                .map(|index| GpuSample {
+                    index,
+                    uuid: format!("GPU-{index}"),
+                    fb_total_bytes: Reading::Value(100 << 30),
+                    fb_used_bytes: Reading::Value(99 << 30),
+                    health: Health {
+                        ecc_dbe_total: Reading::Value(1),
+                        row_remap_failure: Reading::Value(true),
+                        ..Health::default()
+                    },
+                    ..GpuSample::default()
+                })
+                .collect(),
+            ..Snapshot::default()
+        });
+        assert_eq!(app.displayed_model().alerts().len(), 24);
+        app.handle_key(key_press(KeyCode::Char('a')));
+        app.handle_key(key_press(KeyCode::Up));
+        assert_eq!(app.state().selected_alert, 23);
+        for (w, h) in [(80, 24), (60, 19), (40, 10)] {
+            let frame = app.render(w, h, String::new());
+            let selected = frame
+                .lines
+                .iter()
+                .find(|line| line.plain_text().contains("▸▲ GPU 7: HBM"))
+                .unwrap();
+            assert_eq!(selected.hit_at(4), Some(HitTarget::OpenGpu(7)));
+        }
+        app.handle_key(key_press(KeyCode::Enter));
+        assert_eq!(app.state().view, ViewId::Detail);
+        assert_eq!(app.state().selected_gpu, 7);
+        app.handle_key(key_press(KeyCode::Char('a')));
+        // A retained alert may expire between frames, leaving a stale selection.
+        app.state_mut().selected_alert = 99;
+        app.handle_mouse(mouse_ev(MouseEventKind::ScrollUp, 0, 0));
+        let frame = app.render(40, 10, String::new());
+        let row = frame
+            .lines
+            .iter()
+            .position(|line| line.plain_text().contains("▸▲ GPU 7: 1 uncorrectable"))
+            .unwrap();
+        assert!(frame.lines[row + 1].plain_text().contains("recorded."));
+        app.state_mut().selected_gpu = 0;
+        app.handle_mouse(mouse_ev(
+            MouseEventKind::Down(MouseButton::Left),
+            4,
+            u16::try_from(row + 1).unwrap(),
+        ));
+        assert_eq!(app.state().view, ViewId::Detail);
+        assert_eq!(app.state().selected_gpu, 7);
     }
 }

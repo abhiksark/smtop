@@ -192,7 +192,59 @@ struct ActiveSession {
     gpu_watches: Option<GpuWatches>,
     mig_instances: Vec<MigInstanceInfo>,
     mig_watches: Option<MigWatches>,
-    saw_mig_enabled: bool,
+    last_mig_refresh: Instant,
+}
+
+impl ActiveSession {
+    fn refresh_mig(&mut self, profiling_enabled: bool, interval: Duration) {
+        // A failed query leaves the last known hierarchy intact. A successful empty one clears it.
+        if let Ok(mut instances) = self.backend.mig_gpu_instances() {
+            instances.sort_unstable_by_key(|m| m.entity_id);
+            if instances != self.mig_instances {
+                self.mig_watches = None;
+                self.mig_instances = instances;
+            }
+        }
+
+        if self.mig_instances.is_empty() {
+            return;
+        }
+        if self.mig_watches.is_none() {
+            let ids: Vec<_> = self.mig_instances.iter().map(|m| m.entity_id).collect();
+            let Ok(group) = self.backend.create_mig_group(&ids) else {
+                return;
+            };
+            self.mig_watches = Some(MigWatches {
+                group,
+                mem_watch: None,
+                prof_watch: None,
+            });
+        }
+        if let Some(mw) = &mut self.mig_watches
+            && mw.mem_watch.is_none()
+        {
+            mw.mem_watch = mw
+                .group
+                .watch(&MIG_MEM_FIELDS, interval, WATCH_KEEP_AGE)
+                .ok();
+        }
+        if profiling_enabled {
+            self.watch_mig_profiling(interval);
+        }
+    }
+
+    fn watch_mig_profiling(&mut self, interval: Duration) -> bool {
+        let Some(mw) = &mut self.mig_watches else {
+            return false;
+        };
+        if mw.prof_watch.is_none() && !self.mig_prof_fields.is_empty() {
+            mw.prof_watch = mw
+                .group
+                .watch(&self.mig_prof_fields, interval, WATCH_KEEP_AGE)
+                .ok();
+        }
+        mw.prof_watch.is_some()
+    }
 }
 
 struct TickReadings {
@@ -299,7 +351,7 @@ impl DcgmReader {
     /// # Errors
     ///
     /// Returns [`SourceError::HostEngineLost`] when currently disconnected from the host engine,
-    /// or any [`SourceError`] returned while recreating profiling watches.
+    /// or the physical `GPU` watch error if neither physical nor `MIG` profiling could resume.
     pub fn set_profiling(&mut self, on: bool) -> Result<(), SourceError> {
         let Some(active) = &mut self.session else {
             return Err(SourceError::HostEngineLost);
@@ -317,37 +369,30 @@ impl DcgmReader {
             return Ok(());
         }
 
-        let Some(gw) = &mut active.gpu_watches else {
-            self.profiling_enabled = true;
-            return Ok(());
-        };
-        if gw.prof_watch.is_some() || active.all_prof_fields.is_empty() {
-            self.profiling_enabled = true;
-            return Ok(());
-        }
-
-        let watch = start_profiling_watch(
-            gw.group.as_ref(),
-            &active.all_prof_fields,
-            &active.primary_prof_fields,
-            self.interval,
-        )
-        .inspect_err(|_| {
-            gw.last_prof_retry = Some(Instant::now());
-        })?;
-        self.profiling_enabled = true;
-        gw.prof_watch = Some(watch);
-        gw.last_prof_retry = None;
-
-        if let Some(mw) = &mut active.mig_watches
-            && mw.prof_watch.is_none()
-            && !active.mig_prof_fields.is_empty()
+        let has_mig_watch = active.watch_mig_profiling(self.interval);
+        if let Some(gw) = &mut active.gpu_watches
+            && gw.prof_watch.is_none()
+            && !active.all_prof_fields.is_empty()
         {
-            mw.prof_watch = mw
-                .group
-                .watch(&active.mig_prof_fields, self.interval, WATCH_KEEP_AGE)
-                .ok();
+            match start_profiling_watch(
+                gw.group.as_ref(),
+                &active.all_prof_fields,
+                &active.primary_prof_fields,
+                self.interval,
+            ) {
+                Ok(watch) => {
+                    gw.prof_watch = Some(watch);
+                    gw.last_prof_retry = None;
+                }
+                Err(error) => {
+                    gw.last_prof_retry = Some(Instant::now());
+                    if !has_mig_watch {
+                        return Err(error);
+                    }
+                }
+            }
         }
+        self.profiling_enabled = true;
         Ok(())
     }
 
@@ -368,7 +413,7 @@ impl DcgmReader {
                 gpu_watches: None,
                 mig_instances: Vec::new(),
                 mig_watches: None,
-                saw_mig_enabled: false,
+                last_mig_refresh: now,
             });
         }
 
@@ -397,17 +442,7 @@ impl DcgmReader {
             (None, None)
         };
 
-        let mig_instances = session.mig_gpu_instances().unwrap_or_default();
-        let mig_watches = build_mig_watches(
-            session.as_ref(),
-            &mig_instances,
-            &mig_prof_fields,
-            self.profiling_enabled,
-            self.interval,
-        );
-        let saw_mig_enabled = !mig_instances.is_empty();
-
-        Ok(ActiveSession {
+        let mut active = ActiveSession {
             backend: session,
             gpus,
             supported_prof,
@@ -421,10 +456,12 @@ impl DcgmReader {
                 prof_watch,
                 last_prof_retry,
             }),
-            mig_instances,
-            mig_watches,
-            saw_mig_enabled,
-        })
+            mig_instances: Vec::new(),
+            mig_watches: None,
+            last_mig_refresh: now,
+        };
+        active.refresh_mig(self.profiling_enabled, self.interval);
+        Ok(active)
     }
 
     fn sample_connected(
@@ -478,14 +515,16 @@ impl DcgmReader {
 
         let status = if !profiling_enabled {
             DcgmStatus::ProfilingReleased
-        } else if !tick.has_prof_watch
-            || samples
-                .iter()
-                .all(|g| !matches!(g.prof.sm_active, Reading::Value(_)))
-        {
-            DcgmStatus::ProfilingPaused
-        } else {
+        } else if samples.iter().any(|gpu| {
+            gpu.prof.sm_active.value().is_some()
+                || gpu
+                    .migs
+                    .iter()
+                    .any(|mig| mig.prof.sm_active.value().is_some())
+        }) {
             DcgmStatus::Connected
+        } else {
+            DcgmStatus::ProfilingPaused
         };
 
         Ok((status, samples))
@@ -540,6 +579,20 @@ impl DcgmReader {
     }
 }
 
+fn read_mig_watch(
+    watch: &mut Option<Box<dyn WatchHandle>>,
+    readings: &mut Vec<FieldReading>,
+) -> bool {
+    let Some(active) = watch else { return false };
+    let Ok(batch) = active.latest() else {
+        // The next hierarchy refresh recreates this watch without disturbing its peers.
+        *watch = None;
+        return false;
+    };
+    readings.extend(batch);
+    true
+}
+
 fn collect_active_readings(
     active: &mut ActiveSession,
     profiling_enabled: bool,
@@ -554,8 +607,8 @@ fn collect_active_readings(
         });
     };
 
-    let core_readings = gw.core_watch.latest()?;
-    let nvlink_err_readings = gw.nvlink_err_watch.latest()?;
+    let mut readings = gw.core_watch.latest()?;
+    readings.extend(gw.nvlink_err_watch.latest()?);
 
     if profiling_enabled
         && gw.prof_watch.is_none()
@@ -575,62 +628,20 @@ fn collect_active_readings(
         }
     }
 
-    let prof_readings = match (&gw.prof_watch, profiling_enabled) {
-        (Some(pw), true) => pw.latest()?,
-        _ => Vec::new(),
-    };
+    if profiling_enabled && let Some(pw) = &gw.prof_watch {
+        readings.extend(pw.latest()?);
+    }
     let has_prof_watch = gw.prof_watch.is_some();
 
-    let any_mig_mode = core_readings.iter().any(|r| {
-        r.entity_group == sys::DCGM_FE_GPU && r.field == FI_DEV_MIG_MODE && r.value == Value::Int(1)
-    });
-    if any_mig_mode && !active.saw_mig_enabled {
-        active.saw_mig_enabled = true;
-        if let Ok(instances) = active.backend.mig_gpu_instances() {
-            active.mig_watches = build_mig_watches(
-                active.backend.as_ref(),
-                &instances,
-                &active.mig_prof_fields,
-                profiling_enabled,
-                interval,
-            );
-            active.mig_instances = instances;
-        }
+    if now.saturating_duration_since(active.last_mig_refresh) >= RECONNECT_INTERVAL {
+        active.last_mig_refresh = now;
+        active.refresh_mig(profiling_enabled, interval);
     }
 
-    let mig_mem_readings = active
-        .mig_watches
-        .as_ref()
-        .and_then(|mw| mw.mem_watch.as_ref())
-        .and_then(|w| w.latest().ok())
-        .unwrap_or_default();
-    let mig_prof_readings = if profiling_enabled {
-        active
-            .mig_watches
-            .as_ref()
-            .and_then(|mw| mw.prof_watch.as_ref())
-            .and_then(|w| w.latest().ok())
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let has_mig_prof_watch = active
-        .mig_watches
-        .as_ref()
-        .is_some_and(|mw| mw.prof_watch.is_some());
-
-    let mut readings = Vec::with_capacity(
-        core_readings.len()
-            + nvlink_err_readings.len()
-            + prof_readings.len()
-            + mig_mem_readings.len()
-            + mig_prof_readings.len(),
-    );
-    readings.extend(core_readings);
-    readings.extend(nvlink_err_readings);
-    readings.extend(prof_readings);
-    readings.extend(mig_mem_readings);
-    readings.extend(mig_prof_readings);
+    let has_mig_prof_watch = active.mig_watches.as_mut().is_some_and(|mw| {
+        read_mig_watch(&mut mw.mem_watch, &mut readings);
+        profiling_enabled && read_mig_watch(&mut mw.prof_watch, &mut readings)
+    });
 
     Ok(TickReadings {
         readings,
@@ -658,31 +669,6 @@ fn start_profiling_watch(
             }
         }
     }
-}
-
-fn build_mig_watches(
-    session: &dyn SessionBackend,
-    instances: &[MigInstanceInfo],
-    mig_prof_fields: &[u16],
-    profiling_enabled: bool,
-    interval: Duration,
-) -> Option<MigWatches> {
-    if instances.is_empty() {
-        return None;
-    }
-    let entity_ids: Vec<u32> = instances.iter().map(|m| m.entity_id).collect();
-    let group = session.create_mig_group(&entity_ids).ok()?;
-    let mem_watch = group.watch(&MIG_MEM_FIELDS, interval, WATCH_KEEP_AGE).ok();
-    let prof_watch = if profiling_enabled && !mig_prof_fields.is_empty() {
-        group.watch(mig_prof_fields, interval, WATCH_KEEP_AGE).ok()
-    } else {
-        None
-    };
-    Some(MigWatches {
-        group,
-        mem_watch,
-        prof_watch,
-    })
 }
 
 #[expect(
@@ -1962,5 +1948,244 @@ mod tests {
             build_nvlink_samples(0, 2, &by_key, &supported, false, false).0,
             Reading::Blank
         );
+    }
+
+    fn mig_sm(id: u32, sm: f64) -> FieldReading {
+        gi_reading(100 + id, FI_PROF_SM_ACTIVE, Value::Float(sm))
+    }
+
+    fn mig_watch_plans(id: u32) -> [WatchPlan; 2] {
+        let mem = gi_reading(100 + id, FI_DEV_FB_USED, Value::Int(42));
+        [
+            Ok(vec![Ok(vec![mem])]),
+            Ok(vec![Ok(vec![mig_sm(id, 0.55)])]),
+        ]
+    }
+
+    fn mig_session(ids: &[u32], plans: impl Into<VecDeque<WatchPlan>>) -> FakeSession {
+        let instances = ids
+            .iter()
+            .map(|&id| MigInstanceInfo {
+                parent_gpu: 0,
+                entity_id: 100 + id,
+                nvml_instance_id: id,
+                profile_id: 19,
+                profile_slices: 1,
+            })
+            .collect();
+        FakeSession {
+            gpus: Ok(vec![0]),
+            supported_prof: Ok(HashSet::from([FI_PROF_SM_ACTIVE])),
+            mig_instances: Ok(instances),
+            gpu_group_plans: Mutex::new(Some(VecDeque::from([
+                Ok(vec![Ok(vec![
+                    gpu_reading(0, FI_DEV_MIG_MODE, Value::Int(1)),
+                    gpu_reading(0, FI_DEV_UUID, Value::Str("GPU-0".into())),
+                ])]),
+                Ok(vec![]),
+                Ok(vec![Ok(vec![gpu_reading(
+                    0,
+                    FI_PROF_SM_ACTIVE,
+                    Value::Blank,
+                )])]),
+            ]))),
+            mig_group_plans: Mutex::new(Some(plans.into())),
+            gpu_group_log: Arc::default(),
+            gpu_groups_created: Arc::default(),
+            session_dropped: Arc::default(),
+        }
+    }
+
+    fn mig_reader(now: Instant, session: FakeSession) -> DcgmReader {
+        let backend = FakeBackend {
+            sessions: Mutex::new(VecDeque::from([Ok(session)])),
+            connect_calls: Arc::default(),
+        };
+        DcgmReader::from_backend(Box::new(backend), Duration::from_secs(1), now).unwrap()
+    }
+
+    #[test]
+    fn live_mig_slices_enable_peer_comparison_with_blank_parent_counters() {
+        use crate::model::Model;
+        use crate::snapshot::{GpuProcess, HostSample, ProcInfo, ProcessList, Snapshot};
+
+        let now = Instant::now();
+        let prof = Ok(vec![Ok(vec![
+            mig_sm(1, 0.55),
+            mig_sm(2, 0.55),
+            mig_sm(3, 0.0),
+        ])]);
+        let mut reader = mig_reader(now, mig_session(&[1, 2, 3], [Ok(vec![]), prof]));
+        let (dcgm, gpus) = reader.sample_at(now);
+        assert_eq!(gpus[0].prof.sm_active, Reading::Blank);
+        assert_eq!(gpus[0].migs[0].prof.sm_active, Reading::Value(0.55));
+        assert_eq!(dcgm, DcgmStatus::Connected);
+
+        let mut procs = vec![ProcInfo {
+            pid: 100,
+            comm: "torchrun".into(),
+            ..ProcInfo::default()
+        }];
+        let mut processes = Vec::new();
+        for id in 1..=3 {
+            procs.push(ProcInfo {
+                pid: 100 + id,
+                ppid: 100,
+                comm: "python".into(),
+                local_rank: Some(id - 1),
+                ..ProcInfo::default()
+            });
+            processes.push(GpuProcess {
+                pid: 100 + id,
+                gpu_uuid: "GPU-0".into(),
+                gpu_instance: Some(id),
+                ..GpuProcess::default()
+            });
+        }
+        let mut model = Model::new();
+        model.ingest(Snapshot {
+            dcgm,
+            gpus,
+            processes: ProcessList::Listed(processes),
+            host: HostSample {
+                procs,
+                ..HostSample::default()
+            },
+            ..Snapshot::default()
+        });
+        assert_eq!(model.jobs()[0].stragglers.len(), 1);
+        assert_eq!(model.jobs()[0].stragglers[0].local_rank, Some(2));
+    }
+
+    #[test]
+    fn mig_refresh_tracks_creation_replacement_and_removal_across_query_errors() {
+        let now = Instant::now();
+        let mut reader = mig_reader(now, mig_session(&[], []));
+        let (_, first) = reader.sample_at(now);
+        assert!(first[0].mig_enabled && first[0].migs.is_empty());
+
+        // Change only the hierarchy backend, retaining all existing watches.
+        let session = |id| mig_session(&[id], mig_watch_plans(id));
+        reader.session.as_mut().unwrap().backend = Box::new(session(1));
+        assert!(
+            reader.sample_at(now + Duration::from_secs(1)).1[0]
+                .migs
+                .is_empty()
+        );
+        let (status, gpus) = reader.sample_at(now + Duration::from_secs(2));
+        assert_eq!(status, DcgmStatus::Connected);
+        assert_eq!(gpus[0].migs[0].gpu_instance, 1);
+
+        let mut failed = mig_session(&[], []);
+        failed.mig_instances = Err("query failed".into());
+        reader.session.as_mut().unwrap().backend = Box::new(failed);
+        let (status, gpus) = reader.sample_at(now + Duration::from_secs(4));
+        assert_eq!(status, DcgmStatus::Connected);
+        assert_eq!(gpus[0].migs[0].gpu_instance, 1);
+
+        reader.session.as_mut().unwrap().backend = Box::new(session(2));
+        let (status, gpus) = reader.sample_at(now + Duration::from_secs(6));
+        assert_eq!(status, DcgmStatus::Connected);
+        assert_eq!(gpus[0].migs.len(), 1);
+        assert_eq!(gpus[0].migs[0].gpu_instance, 2);
+
+        reader.session.as_mut().unwrap().backend = Box::new(mig_session(&[], []));
+        let (status, gpus) = reader.sample_at(now + Duration::from_secs(8));
+        assert_eq!(status, DcgmStatus::ProfilingPaused);
+        assert!(gpus[0].migs.is_empty());
+    }
+
+    #[test]
+    fn mig_retries_only_missing_watches_at_the_retry_interval() {
+        let now = Instant::now();
+        for fail_mem in [false, true] {
+            let [mem, prof] = mig_watch_plans(1);
+            let busy = Err("busy".into());
+            let plans = if fail_mem {
+                [busy, prof, mem]
+            } else {
+                [mem, busy, prof]
+            };
+            let mut reader = mig_reader(now, mig_session(&[1], plans));
+            let (_, before) = reader.sample_at(now + Duration::from_secs(1));
+            let slice = &before[0].migs[0];
+            assert_eq!(slice.fb_used_bytes.value().is_none(), fail_mem);
+            assert_eq!(slice.prof.sm_active.value().is_some(), fail_mem);
+
+            let (status, after) = reader.sample_at(now + Duration::from_secs(2));
+            assert_eq!(status, DcgmStatus::Connected);
+            let slice = &after[0].migs[0];
+            assert_eq!(slice.fb_used_bytes, Reading::Value(42 * MIB_BYTES));
+            assert_eq!(slice.prof.sm_active, Reading::Value(0.55));
+            let (_, later) = reader.sample_at(now + Duration::from_secs(300));
+            assert_eq!(later[0].migs, after[0].migs);
+        }
+    }
+
+    #[test]
+    fn mig_watch_read_failure_is_retried_without_losing_working_fields() {
+        let now = Instant::now();
+        let [mem, prof] = mig_watch_plans(1);
+        let lost = Ok(vec![Ok(vec![mig_sm(1, 0.75)]), Err("stale watch".into())]);
+        let mut reader = mig_reader(now, mig_session(&[1], [mem, lost, prof]));
+        assert_eq!(reader.sample_at(now).0, DcgmStatus::Connected);
+        let (status, gpus) = reader.sample_at(now + Duration::from_secs(1));
+        assert_eq!(status, DcgmStatus::ProfilingPaused);
+        assert_eq!(
+            gpus[0].migs[0].fb_used_bytes,
+            Reading::Value(42 * MIB_BYTES)
+        );
+        let (status, gpus) = reader.sample_at(now + Duration::from_secs(2));
+        assert_eq!(status, DcgmStatus::Connected);
+        assert_eq!(gpus[0].migs[0].prof.sm_active, Reading::Value(0.55));
+    }
+
+    #[test]
+    fn failed_mig_group_recovers_memory_while_profiling_is_released() {
+        let now = Instant::now();
+        let mut initial = mig_session(&[1], []);
+        initial.mig_group_plans = Mutex::new(None);
+        let mut reader = mig_reader(now, initial);
+        reader.set_profiling(false).unwrap();
+        reader.session.as_mut().unwrap().backend = Box::new(mig_session(&[1], mig_watch_plans(1)));
+        let (status, gpus) = reader.sample_at(now + Duration::from_secs(2));
+        assert_eq!(status, DcgmStatus::ProfilingReleased);
+        assert_eq!(
+            gpus[0].migs[0].fb_used_bytes,
+            Reading::Value(42 * MIB_BYTES)
+        );
+        assert_eq!(gpus[0].migs[0].prof.sm_active, Reading::Blank);
+        let watches = reader
+            .session
+            .as_ref()
+            .unwrap()
+            .mig_watches
+            .as_ref()
+            .unwrap();
+        assert!(watches.prof_watch.is_none());
+
+        reader.set_profiling(true).unwrap();
+        let (status, gpus) = reader.sample_at(now + Duration::from_secs(3));
+        assert_eq!(status, DcgmStatus::Connected);
+        assert_eq!(gpus[0].migs[0].prof.sm_active, Reading::Value(0.55));
+    }
+
+    #[test]
+    fn mig_profiling_can_resume_when_the_parent_watch_fails() {
+        let now = Instant::now();
+        let [mem, prof] = mig_watch_plans(1);
+        let mut session = mig_session(&[1], [mem, prof.clone(), prof]);
+        session.gpu_group_plans = Mutex::new(Some(VecDeque::from([
+            Ok(vec![]),
+            Ok(vec![]),
+            Err("parent unavailable".into()),
+            Err("parent unavailable".into()),
+        ])));
+        let mut reader = mig_reader(now, session);
+        assert_eq!(reader.sample_at(now).0, DcgmStatus::Connected);
+        reader.set_profiling(false).unwrap();
+        assert_eq!(reader.sample_at(now).0, DcgmStatus::ProfilingReleased);
+        reader.set_profiling(true).unwrap();
+        assert_eq!(reader.sample_at(now).0, DcgmStatus::Connected);
     }
 }

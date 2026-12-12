@@ -467,23 +467,6 @@ fn append_link_bar_rows(
     }
 }
 
-fn fallback_link_samples(gpu: &GpuState) -> Vec<LinkSample> {
-    let count = usize::try_from(
-        gpu.capacity
-            .resolved
-            .nvlink_active_links
-            .unwrap_or(18)
-            .clamp(1, 36),
-    )
-    .unwrap_or(18);
-    (0..count)
-        .map(|i| LinkSample {
-            link: u8::try_from(i).unwrap_or(0),
-            ..LinkSample::default()
-        })
-        .collect()
-}
-
 fn render_per_link_bars_box(
     ctx: &mut RenderCtx<'_>,
     gpu: &GpuState,
@@ -500,12 +483,23 @@ fn render_per_link_bars_box(
         .latest_snapshot()
         .is_some_and(|s| s.dcgm == DcgmStatus::Reconnecting);
 
-    let fallback_samples = fallback_link_samples(gpu);
-    let link_samples: &[LinkSample] = if gpu.latest.links.is_empty() {
-        &fallback_samples
-    } else {
-        &gpu.latest.links
-    };
+    let link_samples = gpu.latest.links.as_slice();
+    let title_bold = Style::new().fg(pal.title).add_modifier(Modifier::BOLD);
+    let title = TitleSegment::keep(format!("links of gpu {}", gpu.index), title_bold);
+    if link_samples.is_empty() {
+        let row = CellLine::new(vec![exact_span(
+            " Per-link data unavailable",
+            iw,
+            dim_style,
+        )]);
+        return ctx.panel_box(
+            &[title],
+            &[row],
+            width,
+            box_height,
+            PanelOpts::from_palette(&pal, bordered),
+        );
+    }
 
     let has_lbl_row = ih >= 2;
     let has_err_row = ih >= 3;
@@ -570,15 +564,11 @@ fn render_per_link_bars_box(
         );
     }
 
-    let title_bold = Style::new().fg(pal.title).add_modifier(Modifier::BOLD);
     let sub = gpu.worst_link_error().map_or_else(
-        || format!(" \u{b7} {} links, even share", link_samples.len()),
+        || format!(" \u{b7} {} links", link_samples.len()),
         |err| format!(" \u{b7} link {} is retrying", err.link),
     );
-    let title = [
-        TitleSegment::keep(format!("links of gpu {}", gpu.index), title_bold),
-        TitleSegment::droppable(sub, dim_style, 1),
-    ];
+    let title = [title, TitleSegment::droppable(sub, dim_style, 1)];
     ctx.panel_box(
         &title,
         &out_rows,
@@ -820,12 +810,10 @@ fn render_topology_box(
         } else {
             " PCIe interconnect only: GPUs communicate via PCIe."
         }
-    } else if gpu_count >= 4 {
-        " Traffic is known per GPU and per link. NVSwitch hides which GPU talks to which."
-    } else if gpu_count == 2 {
-        " One NVLink bridge between GPU 0 and GPU 1."
+    } else if ctx.model.gpus().iter().any(|g| g.latest.links.is_empty()) {
+        " Aggregate NVLink rates do not identify individual links or peers."
     } else {
-        " Traffic is known per GPU and per link."
+        " Traffic is known per GPU and per link. Peer traffic is unavailable."
     };
 
     let mut lines = Vec::with_capacity(ih);
@@ -1055,6 +1043,34 @@ mod tests {
     use crate::snapshot::{GpuSample, HostSample, NicSample, Snapshot, Topology};
     use crate::ui::{ColorDepth, ColorScheme};
     use crate::views::{ViewState, render_screen};
+
+    #[test]
+    fn aggregate_rates_do_not_imply_eighteen_measured_lanes() {
+        let mut model = Model::new();
+        model.ingest(Snapshot {
+            gpus: (0..2)
+                .map(|index| GpuSample {
+                    index,
+                    nvlink_tx_bytes_per_s: Reading::Value(12.0e9),
+                    ..GpuSample::default()
+                })
+                .collect(),
+            ..Snapshot::default()
+        });
+        let state = ViewState {
+            view: crate::views::ViewId::Links,
+            ..ViewState::default()
+        };
+        let text = render_screen(&model, &state, 140, 40)
+            .lines
+            .iter()
+            .map(CellLine::plain_text)
+            .collect::<String>();
+        assert!(text.contains("12.0 GB/s"), "{text}");
+        assert!(text.contains("Per-link data unavailable"));
+        assert!(!text.contains("18 links"));
+        assert!(!text.contains("One NVLink bridge"));
+    }
 
     #[test]
     fn topology_lines_omit_trailing_dash_when_switch_has_no_matching_nics() {

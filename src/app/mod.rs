@@ -128,8 +128,10 @@ mod tests {
             tl_train.note.as_ref().map(|n| &n.kind),
             Some(PatternKind::Checkpointing { .. })
         ));
-        // Next sample continues seamlessly at tick 320 -> 321.
-        assert_eq!(train_src.sample().unwrap().gpus.len(), 8);
+        let last = train_app.live_model().latest_snapshot().unwrap().taken_at;
+        let next = train_src.sample().unwrap();
+        assert_eq!(next.gpus.len(), 8);
+        assert_eq!(next.taken_at, last + Duration::from_secs(1));
 
         let infer_cli = Cli::try_parse_from([
             "smtop", "--demo", "infer", "--gpus", "8", "--mig", "--colors", "state",

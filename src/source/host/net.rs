@@ -157,8 +157,8 @@ fn is_ib_port_active(port_dir: &Path) -> bool {
     let Ok(raw) = std::fs::read_to_string(port_dir.join("state")) else {
         return true;
     };
-    let state = raw.trim().to_ascii_uppercase();
-    !state.ends_with("DOWN") && !state.ends_with("NOP")
+    let state = raw.split_once(':').map_or(raw.as_str(), |(_, name)| name);
+    state.trim().eq_ignore_ascii_case("ACTIVE")
 }
 
 pub(crate) fn parse_ib_rate(raw: &str) -> Option<f64> {
@@ -396,5 +396,27 @@ mod tests {
         let second = reader.sample(Some(Duration::from_secs(2)), &[], &[]);
         assert!((second.nics[0].tx_bytes_per_s - 2000.0).abs() < 1e-6);
         assert!((second.nics[0].rx_bytes_per_s - 4000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ethernet_until_an_infiniband_port_becomes_active() {
+        let dir = TestRoot::new("fallback");
+        dir.mkdir("sys/class/net/eth0/device");
+        dir.write("sys/class/net/eth0/statistics/tx_bytes", "100");
+        dir.write("sys/class/net/eth0/statistics/rx_bytes", "200");
+        let mut reader = HostReader::with_root(dir.path());
+        assert_eq!(reader.sample(None, &[], &[]).nics[0].name, "eth0");
+        dir.write("sys/class/infiniband/mlx5_1/ports/1/state", "2: INIT");
+        dir.write("sys/class/infiniband/mlx5_1/ports/2/state", "3: ARMED");
+        dir.write("sys/class/infiniband/mlx5_1/ports/3/state", "INACTIVE");
+        dir.write("sys/class/net/eth0/statistics/tx_bytes", "150");
+        let sample = reader.sample(Some(Duration::from_secs(1)), &[], &[]);
+        assert_eq!(sample.nics[0].name, "eth0");
+        assert!((sample.nics[0].tx_bytes_per_s - 50.0).abs() < f64::EPSILON);
+
+        dir.write("sys/class/infiniband/mlx5_1/ports/2/state", "4: ACTIVE\n");
+        let sample = reader.sample(Some(Duration::from_secs(1)), &[], &[]);
+        assert_eq!(sample.nics.len(), 1);
+        assert_eq!(sample.nics[0].name, "mlx5_1");
     }
 }

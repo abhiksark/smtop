@@ -2,17 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: 2026 The smtop authors
 
-//! Top header bar, active alert strip, bottom key-hint footer, and too-small terminal notice.
+//! Top header bar, alert strip, bottom key-hint footer, and too-small terminal notice.
 
 use ratatui::style::{Modifier, Style};
 
 use crate::layout::ViewId;
-use crate::model::{AlertLevel, Model};
+use crate::model::Model;
 use crate::snapshot::DcgmStatus;
 use crate::ui::{
     CellLine, CellSpan, HitTarget, Palette, cell_width, ellipsis, exact_span, left_right,
 };
 use crate::views::ViewState;
+use crate::views::alerts::alert_message;
 use crate::views::format::shorten_gpu_model;
 
 const TABS: [(u8, &str, &str, ViewId); 4] = [
@@ -254,7 +255,7 @@ pub fn render_header(
     CellLine::new(fallback)
 }
 
-/// Renders the single-row active alert strip below the header, accounting for every alert.
+/// Renders the single-row alert strip below the header, including recently cleared alerts.
 #[must_use]
 pub fn render_alert_line(model: &Model, width: usize, pal: &Palette) -> CellLine {
     let alerts = model.alerts();
@@ -269,6 +270,7 @@ pub fn render_alert_line(model: &Model, width: usize, pal: &Palette) -> CellLine
     let accent_bold = Style::new().fg(pal.accent).add_modifier(Modifier::BOLD);
     let dim_style = Style::new().fg(pal.dim);
 
+    let mut hidden_cleared = 0;
     for k in (1..=alerts.len()).rev() {
         for use_short in [false, true] {
             let mut spans = Vec::with_capacity(1 + k * 2 + 2);
@@ -279,12 +281,9 @@ pub fn render_alert_line(model: &Model, width: usize, pal: &Palette) -> CellLine
                 } else {
                     &alert.text
                 };
-                let fg = match alert.level {
-                    AlertLevel::Bad => pal.bad,
-                    AlertLevel::Warn => pal.warn,
-                };
+                let (msg, style) = alert_message(alert, msg, pal);
                 spans.push(
-                    CellSpan::new(format!("\u{25b2} {msg}"), Style::new().fg(fg))
+                    CellSpan::new(format!("\u{25b2} {msg}"), style)
                         .with_target(HitTarget::OpenGpu(alert.gpu_index)),
                 );
                 spans.push(CellSpan::plain("  "));
@@ -295,6 +294,12 @@ pub fn render_alert_line(model: &Model, width: usize, pal: &Palette) -> CellLine
                     CellSpan::new(format!("+{rem} more"), accent_bold)
                         .with_target(HitTarget::Alerts),
                 );
+                if hidden_cleared > 0 {
+                    spans.push(
+                        CellSpan::new(format!(", {hidden_cleared} cleared"), dim_style)
+                            .with_target(HitTarget::Alerts),
+                    );
+                }
                 spans.push(CellSpan::new(" (a)", dim_style));
             }
             let candidate = CellLine::new(spans);
@@ -302,16 +307,25 @@ pub fn render_alert_line(model: &Model, width: usize, pal: &Palette) -> CellLine
                 return candidate;
             }
         }
+        hidden_cleared += usize::from(!alerts[k - 1].active);
     }
 
     let total = alerts.len();
-    let summary = if total == 1 {
-        " \u{25b2} 1 alert".to_owned()
+    let warn = Style::new().fg(pal.warn);
+    let (summary, style) = if hidden_cleared == total {
+        (format!(" \u{25b2} {total} cleared"), dim_style)
+    } else if hidden_cleared > 0 {
+        (
+            format!(" \u{25b2} {total} alerts, {hidden_cleared} cleared"),
+            warn,
+        )
+    } else if total == 1 {
+        (" \u{25b2} 1 alert".to_owned(), warn)
     } else {
-        format!(" \u{25b2} {total} alerts")
+        (format!(" \u{25b2} {total} alerts"), warn)
     };
     CellLine::new(vec![
-        CellSpan::new(summary, Style::new().fg(pal.warn))
+        CellSpan::new(summary, style)
             .with_target(HitTarget::Alerts)
             .with_clip_ok(true),
         CellSpan::new(" (a)", dim_style).with_clip_ok(true),
@@ -566,6 +580,45 @@ mod tests {
         assert_eq!(single.alerts().len(), 1);
         let tiny_single = render_alert_line(&single, 12, &pal);
         assert!(tiny_single.plain_text().contains("1 alert"));
+    }
+
+    #[test]
+    fn retained_alerts_are_labeled_in_the_strip_and_the_list() {
+        let mut model = model_with_status(DcgmStatus::Demo, "n", 1, true);
+        let state = ViewState {
+            view: ViewId::Alerts,
+            ..ViewState::default()
+        };
+        let active = crate::views::render_screen(&model, &state, 80, 24);
+        assert!(!active.lines[1].plain_text().contains("cleared"));
+        assert!(!active.lines[3].plain_text().contains("cleared"));
+        let mut next = model.latest_snapshot().unwrap().clone();
+        next.taken_at += Duration::from_secs(1);
+        next.gpus[0].fb_used_bytes = Reading::Value(8 * GIB);
+        model.ingest(next);
+        assert!(!model.alerts()[0].active);
+        for width in [40, 80] {
+            let frame = crate::views::render_screen(&model, &state, width, 24);
+            for row in [1, 3] {
+                assert!(frame.lines[row].plain_text().contains("cleared"));
+                assert_eq!(frame.lines[row].hit_at(4), Some(HitTarget::OpenGpu(0)));
+            }
+        }
+        let collapsed = render_alert_line(&model, 12, &Palette::default());
+        assert!(
+            fit_line_checked(&collapsed, 12)
+                .0
+                .plain_text()
+                .contains("cleared")
+        );
+
+        let mut mixed = model_with_status(DcgmStatus::Demo, "n", 2, true);
+        let mut next = mixed.latest_snapshot().unwrap().clone();
+        next.taken_at += Duration::from_secs(1);
+        next.gpus[1].fb_used_bytes = Reading::Value(8 * GIB);
+        mixed.ingest(next);
+        let narrow = render_alert_line(&mixed, 40, &Palette::default());
+        assert!(narrow.plain_text().contains("1 cleared"));
     }
 
     #[test]

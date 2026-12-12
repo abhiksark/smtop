@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use crate::model::ring::{median_f32, median_f64};
 use crate::snapshot::{GpuSample, ProcInfo, ProcessList};
 
-/// Minimum number of `GPU`s in a job before within-job outliers (`◆`) are evaluated.
+/// Minimum number of `GPU`s for the median-only outlier check.
 pub const OUTLIER_MIN_GPUS: usize = 3;
 
 /// `SM` active median deviation threshold (`12` percentage points) for marking an outlier (`◆`).
@@ -590,7 +590,6 @@ fn merge_cohort_singletons(
     proc_by_pid: &HashMap<u32, &ProcInfo>,
 ) {
     let mut cohorts: HashMap<CohortKey, Vec<u32>> = HashMap::new();
-    let mut unmapped: Vec<u32> = Vec::new();
     let mut singleton_roots: Vec<u32> = members_by_root
         .iter()
         .filter_map(|(&root, members)| (members.len() == 1 && members[0] == root).then_some(root))
@@ -630,65 +629,19 @@ fn merge_cohort_singletons(
             if let Some(k) = key {
                 cohorts.entry(k).or_default().push(pid);
             }
-        } else {
-            unmapped.push(pid);
         }
     }
 
-    for (key, group) in cohorts.into_iter().map(|(k, g)| (Some(k), g)).chain(
-        cluster_unmapped_forks(&unmapped, usages_by_pid)
-            .into_iter()
-            .map(|g| (None, g)),
-    ) {
+    // A scheduler can spawn several jobs. Each cohort owns its lowest member PID.
+    for group in cohorts.into_values() {
         if group.len() < 2 || !occupies_disjoint_targets(&group, usages_by_pid) {
             continue;
         }
-        let primary = match key {
-            Some(CohortKey::Spawner(spawner_pid, _))
-                if !members_by_root.contains_key(&spawner_pid) =>
-            {
-                spawner_pid
-            }
-            _ => group[0],
-        };
-        for &pid in &group {
-            if pid != primary
-                && let Some(moved) = members_by_root.remove(&pid)
-            {
-                members_by_root.entry(primary).or_default().extend(moved);
-            }
+        for pid in &group[1..] {
+            members_by_root.remove(pid);
         }
+        members_by_root.insert(group[0], group);
     }
-}
-
-fn cluster_unmapped_forks(
-    sorted_pids: &[u32],
-    usages_by_pid: &HashMap<u32, Vec<RankGpuUsage>>,
-) -> Vec<Vec<u32>> {
-    let pid_mem = |pid: u32| -> u64 {
-        usages_by_pid
-            .get(&pid)
-            .map_or(0, |us| us.iter().filter_map(|u| u.used_bytes).sum())
-    };
-    let mut clusters: Vec<Vec<u32>> = Vec::new();
-    for &pid in sorted_pids {
-        let can_join = clusters.last().and_then(|c| c.last()).is_some_and(|&prev| {
-            let close_pid = pid.saturating_sub(prev) <= 32;
-            let (m_prev, m_cur) = (pid_mem(prev), pid_mem(pid));
-            let similar_mem = if m_prev > 0 && m_cur > 0 {
-                m_prev.min(m_cur).saturating_mul(100) >= m_prev.max(m_cur).saturating_mul(75)
-            } else {
-                m_prev == m_cur
-            };
-            close_pid && similar_mem
-        });
-        if can_join && let Some(last) = clusters.last_mut() {
-            last.push(pid);
-        } else {
-            clusters.push(vec![pid]);
-        }
-    }
-    clusters
 }
 
 fn occupies_disjoint_targets(
@@ -774,20 +727,11 @@ fn build_job(
 
     let root_proc = proc_by_pid.get(&root_pid).copied().cloned();
     let root_holds_gpu = gpu_pids.contains(&root_pid);
-    let root_is_spawner = !root_holds_gpu && root_proc.as_ref().is_some_and(is_spawner_process);
-    let first_rank_user = || {
+    let user = root_proc.as_ref().and_then(|p| p.user.clone()).or_else(|| {
         ranks
             .iter()
             .find_map(|r| r.proc_info.as_ref().and_then(|p| p.user.clone()))
-    };
-    let user = if root_is_spawner {
-        first_rank_user().or_else(|| root_proc.as_ref().and_then(|p| p.user.clone()))
-    } else {
-        root_proc
-            .as_ref()
-            .and_then(|p| p.user.clone())
-            .or_else(first_rank_user)
-    };
+    });
     let container = root_proc
         .as_ref()
         .and_then(|p| p.container.clone())
@@ -797,12 +741,7 @@ fn build_job(
                 .find_map(|r| r.proc_info.as_ref().and_then(|p| p.container.clone()))
         });
 
-    let name_proc = if root_is_spawner {
-        ranks.first().and_then(|r| r.proc_info.as_ref())
-    } else {
-        root_proc.as_ref()
-    };
-    let name = shorten_job_name(name_proc, root_pid);
+    let name = shorten_job_name(root_proc.as_ref(), root_pid);
     let label = if ranks.len() > 1 {
         format!("{name} \u{b7} {} ranks", ranks.len())
     } else {
@@ -1459,7 +1398,7 @@ fn evaluate_mig_job_stragglers<S: std::hash::BuildHasher>(
             .filter(|s| s.4 == width)
             .map(|s| s.3)
             .collect();
-        if same_width_sms.len() >= OUTLIER_MIN_GPUS {
+        if width != 0 && same_width_sms.len() >= OUTLIER_MIN_GPUS {
             let mut sorted = same_width_sms;
             sorted.sort_by(f32::total_cmp);
             if bimodal_split_index(&sorted).is_some() {
@@ -1858,7 +1797,8 @@ pub fn analyze_job_stragglers<S: std::hash::BuildHasher>(
     analyze_job_stragglers_full(jobs, signals, &HashMap::new())
 }
 
-/// Analyzes within-job stragglers (including multi-slice `MIG` jobs) and `spin-wait` `GPU`s.
+/// Analyzes stragglers and `spin-wait` with unknown `MIG` widths, so only outright stalls
+/// are attributed to individual slices.
 pub fn analyze_job_stragglers_with_mig<S1, S2>(
     jobs: &mut [Job],
     signals: &HashMap<u32, GpuPeerSignal, S1>,
@@ -1892,8 +1832,8 @@ where
     outliers
 }
 
-/// Marks within-job `SM` active outliers (`◆`) on jobs spanning at least 3 `GPU`s
-/// and returns the set of outlier `GPU` indices.
+/// Computes median-only `SM` outliers for jobs spanning at least three `GPU`s.
+/// The monitor also considers hardware and slice signals in [`super::Model::ingest`].
 pub fn detect_outliers<S: std::hash::BuildHasher>(
     jobs: &mut [Job],
     sm_medians: &HashMap<u32, f32, S>,
@@ -2426,67 +2366,18 @@ mod tests {
     }
 
     #[test]
-    fn within_job_outliers_require_three_gpus_and_twelve_point_gap() {
-        let gpus = make_gpus(6);
-        let mut host_with_ranks = vec![
-            proc_entry(
-                1000,
-                1,
-                "torchrun",
-                Some("torchrun train.py"),
-                None,
-                0.1,
-                None,
-            ),
-            proc_entry(2000, 1, "vllm", Some("vllm serve m"), None, 0.1, None),
-        ];
-        let mut gpu_procs = Vec::new();
-        for g in 0..4u32 {
-            host_with_ranks.push(proc_entry(
-                1010 + g,
-                1000,
-                "python",
-                None,
-                Some(g),
-                1.0,
-                None,
-            ));
-            gpu_procs.push(GpuProcess {
-                pid: 1010 + g,
-                gpu_uuid: format!("GPU-{g}"),
-                gpu_instance: None,
-                used_bytes: Some(40 << 30),
-                share: None,
-            });
-        }
-        for g in 4..6u32 {
-            host_with_ranks.push(proc_entry(2010 + g, 2000, "python", None, None, 1.0, None));
-            gpu_procs.push(GpuProcess {
-                pid: 2010 + g,
-                gpu_uuid: format!("GPU-{g}"),
-                gpu_instance: None,
-                used_bytes: Some(40 << 30),
-                share: None,
-            });
-        }
-
-        let mut jobs = group_jobs(&gpus, &ProcessList::Listed(gpu_procs), &host_with_ranks);
-        let medians = HashMap::from([
-            (0, 0.85_f32),
-            (1, 0.84_f32),
-            (2, 0.86_f32),
-            (3, 0.60_f32),
-            (4, 0.90_f32),
-            (5, 0.10_f32),
-        ]);
+    fn median_only_outliers_require_three_gpus_and_twelve_point_gap() {
+        let mut jobs = [make_n_rank_job(3), make_n_rank_job(2)];
+        // GPU 0 is 13 points above the median. GPU 1 is exactly 12 points below.
+        let medians = HashMap::from([(0, 0.25_f32), (1, 0.0), (2, 0.12)]);
 
         let outliers = detect_outliers(&mut jobs, &medians);
-        assert_eq!(outliers, HashSet::from([3]));
-        assert_eq!(jobs[0].outlier_gpus, vec![3]);
+        assert_eq!(outliers, HashSet::from([0]));
+        assert_eq!(jobs[0].outlier_gpus, vec![0]);
         assert!(jobs[1].outlier_gpus.is_empty());
 
         // When fewer than 3 GPUs have medians available, no outliers are marked.
-        let sparse = HashMap::from([(0, 0.85_f32), (3, 0.10_f32)]);
+        let sparse = HashMap::from([(0, 0.85_f32), (2, 0.10_f32)]);
         assert!(detect_outliers(&mut jobs, &sparse).is_empty());
         assert!(jobs[0].outlier_gpus.is_empty());
     }
@@ -2796,7 +2687,7 @@ mod tests {
     }
 
     #[test]
-    fn group_jobs_merges_slurm_mpmd_shell_wrappers_and_unmapped_container_pids() {
+    fn group_jobs_merges_slurm_ranks_and_launcher_shell_wrappers() {
         let gpus = make_gpus(8);
 
         // 1. Direct Slurm srun/slurmstepd MPMD (8 python ranks directly under slurmstepd).
@@ -2882,21 +2773,98 @@ mod tests {
         assert_eq!(wrap_jobs.len(), 1);
         assert_eq!(wrap_jobs[0].root_pid, 300);
         assert_eq!(wrap_jobs[0].gpus, vec![0, 1, 2, 3]);
+    }
 
-        // 3. Container PID namespace mismatch: 4 unmapped host-namespace PIDs across 4 GPUs.
-        let ns_gpu_procs: Vec<GpuProcess> = (0..4_u32)
-            .map(|r| GpuProcess {
-                pid: 184_520 + r,
-                gpu_uuid: format!("GPU-{r}"),
-                gpu_instance: None,
-                used_bytes: Some(50 << 30),
-                share: None,
+    #[test]
+    fn nearby_unmapped_pids_do_not_establish_a_shared_job() {
+        let gpus = make_gpus(4);
+        for used_bytes in [None, Some(50 << 30)] {
+            let processes = ProcessList::Listed(
+                (0..4)
+                    .map(|r| GpuProcess {
+                        pid: 184_520 + r,
+                        gpu_uuid: format!("GPU-{r}"),
+                        used_bytes,
+                        ..GpuProcess::default()
+                    })
+                    .collect(),
+            );
+            let jobs = group_jobs(&gpus, &processes, &[]);
+            assert_eq!(jobs.len(), 4);
+            assert!(jobs.iter().all(|job| job.ranks.len() == 1));
+        }
+    }
+
+    #[test]
+    fn commands_with_one_spawner_keep_their_own_roots() {
+        use std::time::{Duration, SystemTime};
+
+        use crate::model::{AlertKey, Model};
+        use crate::snapshot::{HostSample, Reading, Snapshot};
+
+        let mut gpus = make_gpus(6);
+        for gpu in &mut gpus {
+            gpu.prof.sm_active = Reading::Value(if gpu.index % 3 == 2 { 0.01 } else { 0.9 });
+        }
+        let mut host = vec![proc_entry(42, 1, "slurmstepd", None, None, 0.0, None)];
+        let mut processes = Vec::new();
+        for i in 0..6 {
+            let cmd = if i < 3 {
+                "python train.py"
+            } else {
+                "python serve.py"
+            };
+            host.push(proc_entry(
+                101 + i,
+                42,
+                "python",
+                Some(cmd),
+                Some(i % 3),
+                0.0,
+                None,
+            ));
+            processes.push(GpuProcess {
+                pid: 101 + i,
+                gpu_uuid: format!("GPU-{i}"),
+                ..GpuProcess::default()
+            });
+        }
+        for group in processes.chunks(3) {
+            let solo = group_jobs(&gpus, &ProcessList::Listed(group.to_vec()), &host);
+            assert_eq!(solo.len(), 1);
+            assert_eq!(solo[0].root_pid, group[0].pid);
+        }
+        let mut model = Model::new();
+        for sec in 0..=45 {
+            let with_sibling = (10..45).contains(&sec);
+            let visible = if with_sibling {
+                &processes[..]
+            } else {
+                &processes[..3]
+            };
+            model.ingest(Snapshot {
+                taken_at: SystemTime::UNIX_EPOCH + Duration::from_secs(sec),
+                gpus: gpus.clone(),
+                processes: ProcessList::Listed(visible.iter().rev().cloned().collect()),
+                host: HostSample {
+                    procs: host.clone(),
+                    ..HostSample::default()
+                },
+                ..Snapshot::default()
+            });
+            assert_eq!(model.job_for_gpu(0).unwrap().root_pid, 101);
+            assert_eq!(
+                model.job_for_gpu(3).map(|j| j.root_pid),
+                with_sibling.then_some(104)
+            );
+            let stalled = |pid| {
+                model.alerts().iter().any(|a| {
+                a.active && matches!(a.key, AlertKey::JobStraggler { root_pid, .. } if root_pid == pid)
             })
-            .collect();
-        let ns_jobs = group_jobs(&gpus[..4], &ProcessList::Listed(ns_gpu_procs), &[]);
-        assert_eq!(ns_jobs.len(), 1);
-        assert_eq!(ns_jobs[0].ranks.len(), 4);
-        assert_eq!(ns_jobs[0].gpus, vec![0, 1, 2, 3]);
+            };
+            assert_eq!(stalled(101), sec >= 30);
+            assert_eq!(stalled(104), (40..45).contains(&sec));
+        }
     }
 
     fn make_n_rank_job(n: u32) -> Job {

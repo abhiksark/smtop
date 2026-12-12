@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use crate::model::ring::{median_f32, median_f64};
 use crate::snapshot::{GpuSample, ProcInfo, ProcessList};
 
-/// Minimum number of `GPU`s in a job before within-job outliers (`◆`) are evaluated.
+/// Minimum number of `GPU`s for the median-only outlier check.
 pub const OUTLIER_MIN_GPUS: usize = 3;
 
 /// `SM` active median deviation threshold (`12` percentage points) for marking an outlier (`◆`).
@@ -1459,7 +1459,7 @@ fn evaluate_mig_job_stragglers<S: std::hash::BuildHasher>(
             .filter(|s| s.4 == width)
             .map(|s| s.3)
             .collect();
-        if same_width_sms.len() >= OUTLIER_MIN_GPUS {
+        if width != 0 && same_width_sms.len() >= OUTLIER_MIN_GPUS {
             let mut sorted = same_width_sms;
             sorted.sort_by(f32::total_cmp);
             if bimodal_split_index(&sorted).is_some() {
@@ -1858,7 +1858,8 @@ pub fn analyze_job_stragglers<S: std::hash::BuildHasher>(
     analyze_job_stragglers_full(jobs, signals, &HashMap::new())
 }
 
-/// Analyzes within-job stragglers (including multi-slice `MIG` jobs) and `spin-wait` `GPU`s.
+/// Analyzes stragglers and `spin-wait` with unknown `MIG` widths, so only outright stalls
+/// are attributed to individual slices.
 pub fn analyze_job_stragglers_with_mig<S1, S2>(
     jobs: &mut [Job],
     signals: &HashMap<u32, GpuPeerSignal, S1>,
@@ -1892,8 +1893,8 @@ where
     outliers
 }
 
-/// Marks within-job `SM` active outliers (`◆`) on jobs spanning at least 3 `GPU`s
-/// and returns the set of outlier `GPU` indices.
+/// Computes median-only `SM` outliers for jobs spanning at least three `GPU`s.
+/// The monitor also considers hardware and slice signals in [`super::Model::ingest`].
 pub fn detect_outliers<S: std::hash::BuildHasher>(
     jobs: &mut [Job],
     sm_medians: &HashMap<u32, f32, S>,
@@ -2426,67 +2427,18 @@ mod tests {
     }
 
     #[test]
-    fn within_job_outliers_require_three_gpus_and_twelve_point_gap() {
-        let gpus = make_gpus(6);
-        let mut host_with_ranks = vec![
-            proc_entry(
-                1000,
-                1,
-                "torchrun",
-                Some("torchrun train.py"),
-                None,
-                0.1,
-                None,
-            ),
-            proc_entry(2000, 1, "vllm", Some("vllm serve m"), None, 0.1, None),
-        ];
-        let mut gpu_procs = Vec::new();
-        for g in 0..4u32 {
-            host_with_ranks.push(proc_entry(
-                1010 + g,
-                1000,
-                "python",
-                None,
-                Some(g),
-                1.0,
-                None,
-            ));
-            gpu_procs.push(GpuProcess {
-                pid: 1010 + g,
-                gpu_uuid: format!("GPU-{g}"),
-                gpu_instance: None,
-                used_bytes: Some(40 << 30),
-                share: None,
-            });
-        }
-        for g in 4..6u32 {
-            host_with_ranks.push(proc_entry(2010 + g, 2000, "python", None, None, 1.0, None));
-            gpu_procs.push(GpuProcess {
-                pid: 2010 + g,
-                gpu_uuid: format!("GPU-{g}"),
-                gpu_instance: None,
-                used_bytes: Some(40 << 30),
-                share: None,
-            });
-        }
-
-        let mut jobs = group_jobs(&gpus, &ProcessList::Listed(gpu_procs), &host_with_ranks);
-        let medians = HashMap::from([
-            (0, 0.85_f32),
-            (1, 0.84_f32),
-            (2, 0.86_f32),
-            (3, 0.60_f32),
-            (4, 0.90_f32),
-            (5, 0.10_f32),
-        ]);
+    fn median_only_outliers_require_three_gpus_and_twelve_point_gap() {
+        let mut jobs = [make_n_rank_job(3), make_n_rank_job(2)];
+        // GPU 0 is 13 points above the median. GPU 1 is exactly 12 points below.
+        let medians = HashMap::from([(0, 0.25_f32), (1, 0.0), (2, 0.12)]);
 
         let outliers = detect_outliers(&mut jobs, &medians);
-        assert_eq!(outliers, HashSet::from([3]));
-        assert_eq!(jobs[0].outlier_gpus, vec![3]);
+        assert_eq!(outliers, HashSet::from([0]));
+        assert_eq!(jobs[0].outlier_gpus, vec![0]);
         assert!(jobs[1].outlier_gpus.is_empty());
 
         // When fewer than 3 GPUs have medians available, no outliers are marked.
-        let sparse = HashMap::from([(0, 0.85_f32), (3, 0.10_f32)]);
+        let sparse = HashMap::from([(0, 0.85_f32), (2, 0.10_f32)]);
         assert!(detect_outliers(&mut jobs, &sparse).is_empty());
         assert!(jobs[0].outlier_gpus.is_empty());
     }

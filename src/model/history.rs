@@ -131,6 +131,33 @@ pub struct GpuHistory {
 }
 
 impl GpuHistory {
+    pub(super) fn keep_last(&mut self, len: usize) {
+        self.sm_active.keep_last(len);
+        self.sm_occupancy.keep_last(len);
+        self.tensor_active.keep_last(len);
+        self.dram_active.keep_last(len);
+        self.nvlink_util.keep_last(len);
+        self.nvlink_tx_util.keep_last(len);
+        self.nvlink_rx_util.keep_last(len);
+        self.pcie_tx_util.keep_last(len);
+        self.pcie_rx_util.keep_last(len);
+        self.pcie_util.keep_last(len);
+        self.fp_pipe_active.keep_last(len);
+        self.int_pipe_active.keep_last(len);
+        self.power_util.keep_last(len);
+        self.gpu_util.keep_last(len);
+        self.sm_clock_mhz.keep_last(len);
+        self.nvlink_tx_bytes_per_s.keep_last(len);
+        self.nvlink_rx_bytes_per_s.keep_last(len);
+        self.pcie_tx_bytes_per_s.keep_last(len);
+        self.pcie_rx_bytes_per_s.keep_last(len);
+        self.power_w.keep_last(len);
+        self.gpu_temp_c.keep_last(len);
+        self.fb_used_bytes.keep_last(len);
+        self.event_reasons.keep_last(len);
+        self.pcie_replays.keep_last(len);
+    }
+
     /// Returns the normalized `[0.0, 1.0]` ring corresponding to `metric`.
     #[must_use]
     pub const fn metric(&self, metric: TimelineMetric) -> &Ring<Option<f32>> {
@@ -261,6 +288,15 @@ pub struct MigHistory {
 }
 
 impl MigHistory {
+    pub(super) fn keep_last(&mut self, len: usize) {
+        self.sm_active.keep_last(len);
+        self.sm_occupancy.keep_last(len);
+        self.tensor_active.keep_last(len);
+        self.dram_active.keep_last(len);
+        self.fb_used_bytes.keep_last(len);
+        self.fb_total_bytes.keep_last(len);
+    }
+
     /// Appends one `None` gap across all slice rings.
     pub fn push_gap(&mut self) {
         self.sm_active.push(None);
@@ -296,6 +332,13 @@ pub struct LinkCounterHistory {
 }
 
 impl LinkCounterHistory {
+    pub(super) fn keep_last(&mut self, len: usize) {
+        self.flit_crc_errors.keep_last(len);
+        self.data_crc_errors.keep_last(len);
+        self.replay_errors.keep_last(len);
+        self.recovery_errors.keep_last(len);
+    }
+
     /// Appends `None` gaps across all four cumulative error counter rings.
     pub fn push_gap(&mut self) {
         self.flit_crc_errors.push(None);
@@ -337,6 +380,18 @@ pub struct HostHistory {
 }
 
 impl HostHistory {
+    pub(super) fn keep_last(&mut self, len: usize) {
+        self.cpu_busy.keep_last(len);
+        self.ram_used_bytes.keep_last(len);
+        self.ram_total_bytes.keep_last(len);
+        self.ram_util.keep_last(len);
+        self.disk_read_bytes_per_s.keep_last(len);
+        self.disk_write_bytes_per_s.keep_last(len);
+        self.nic_tx_bytes_per_s.keep_last(len);
+        self.nic_rx_bytes_per_s.keep_last(len);
+        self.nic_total_bytes_per_s.keep_last(len);
+    }
+
     /// Appends one `HostSample` to all host rings.
     #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
     pub fn push_sample(&mut self, host: &HostSample) {

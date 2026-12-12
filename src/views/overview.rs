@@ -14,7 +14,6 @@ use crate::layout::{
     overview_columns, overview_split, window_start,
 };
 use crate::model::jobs::format_gpu_list;
-use crate::model::patterns::bucket_2s_opt_f32;
 use crate::model::{GpuState, Job, MigState, TimelineMetric};
 use crate::snapshot::{NicSample, ProcessList, reasons};
 use crate::ui::{
@@ -404,17 +403,13 @@ fn render_history_box(
 
     let mut backing: Vec<(Vec<f32>, String)> = Vec::with_capacity(defs.len());
     for &(_, metric, _) in &defs {
-        let raw = ctx
+        let (vals, latest) = ctx
             .model
-            .job_average_history(ctx.selected_gpu, metric, samples);
-        let readout = raw.last().copied().flatten().map_or_else(
+            .job_average_graph(ctx.selected_gpu, metric, samples);
+        let readout = latest.map_or_else(
             || "   \u{2013}".to_owned(),
             |v| format!("{:>3}%", round_pct_f32(v)),
         );
-        let vals: Vec<f32> = raw
-            .into_iter()
-            .map(|x| x.unwrap_or(0.0).clamp(0.0, 1.0))
-            .collect();
         backing.push((vals, readout));
     }
 
@@ -477,7 +472,7 @@ fn render_heat_box(
                 if on { bright_bold } else { text_style },
             )
             .with_target(HitTarget::GpuRow(gpu.index));
-            let buckets = bucket_2s_opt_f32(&gpu.history.sm_active, cw);
+            let buckets = ctx.model.time_window().heat(&gpu.history.sm_active, cw);
             let strip =
                 heat_strip_spans(&buckets, ctx.state.scheme, ctx.state.depth, MetricHue::Sm);
             let mut spans = Vec::with_capacity(1 + strip.spans.len());
@@ -789,10 +784,7 @@ fn append_multi_job_lines(
 
     for (idx, j) in main_jobs.iter().take(shown_main).enumerate() {
         let is_sel = j.gpus.contains(&ctx.selected_gpu);
-        let all_idle = !j.gpus.is_empty()
-            && j.gpus
-                .iter()
-                .all(|&g| ctx.model.gpu(g).is_some_and(|gs| gs.idle_5m));
+        let all_idle = !j.gpus.is_empty() && j.gpus.iter().all(|&g| ctx.model.job_idle_on(j, g));
         let has_straggler = !j.stragglers.is_empty();
         let all_spin = !j.gpus.is_empty() && j.spin_wait_gpus.len() == j.gpus.len();
         let st = if all_idle || has_straggler || all_spin {

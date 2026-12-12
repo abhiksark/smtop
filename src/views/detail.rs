@@ -803,17 +803,19 @@ fn format_single_job_occupant(job: &crate::model::Job, gpu_index: u32) -> String
             .and_then(|p| p.user.as_deref())
             .or(job.user.as_deref())
             .unwrap_or("?");
-        let gpu_mem: u64 = rank
+        let memory = rank
             .usages
             .iter()
             .filter(|u| u.gpu_index == gpu_index)
-            .fold(0_u64, |acc, u| {
-                acc.saturating_add(u.used_bytes.unwrap_or(0))
-            });
-        let mem_gib = (gpu_mem as f64) / GIB_F64;
+            .filter_map(|u| u.used_bytes)
+            .reduce(u64::saturating_add)
+            .map_or_else(
+                || "memory unknown".to_owned(),
+                |bytes| format!("{:.1} GB", bytes as f64 / GIB_F64),
+            );
         let label = format_rank_job_label(job, rank_idx, rank);
         format!(
-            "pid {} \u{b7} {user} \u{b7} {label} \u{b7} {mem_gib:.1} GB",
+            "pid {} \u{b7} {user} \u{b7} {label} \u{b7} {memory}",
             rank.pid
         )
     } else {
@@ -838,7 +840,12 @@ fn describe_gpu_occupant(model: &Model, gpu: &GpuState) -> (String, bool) {
         return ("process info unavailable (NVML)".to_owned(), true);
     }
     if !gpu.latest.nvml_visible {
-        return ("not visible from this session".to_owned(), true);
+        let mut message = "process list incomplete".to_owned();
+        if let Some(job) = model.job_for_gpu(gpu.index) {
+            message.push_str(" \u{b7} ");
+            message.push_str(&format_single_job_occupant(job, gpu.index));
+        }
+        return (message, true);
     }
 
     let matching_jobs: Vec<_> = model
@@ -1008,6 +1015,29 @@ pub(crate) fn render_detail(
 mod tests {
     use super::*;
     use crate::snapshot::{GpuProcess, GpuSample, HostSample, ProcInfo, ProcessList, Snapshot};
+
+    #[test]
+    fn incomplete_queries_preserve_the_known_occupant() {
+        let mut model = Model::new();
+        model.ingest(Snapshot {
+            gpus: vec![GpuSample {
+                uuid: "GPU-0".into(),
+                ..GpuSample::default()
+            }],
+            processes: ProcessList::Listed(vec![GpuProcess {
+                pid: 456,
+                gpu_uuid: "GPU-0".into(),
+                ..GpuProcess::default()
+            }]),
+            ..Snapshot::default()
+        });
+        let (text, _) = describe_gpu_occupant(&model, model.gpu(0).unwrap());
+        assert!(
+            text.contains("incomplete") && text.contains("pid 456"),
+            "{text}"
+        );
+        assert!(!text.contains("0.0 GB"));
+    }
 
     #[test]
     fn occupant_footer_includes_worker_title_or_rank_under_slurmstepd() {

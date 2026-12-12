@@ -707,6 +707,8 @@ fn build_jobs_panel_lines(ctx: &RenderCtx<'_>, jiw: usize) -> Vec<CellLine> {
             .is_some_and(|s| matches!(s.processes, ProcessList::Unavailable))
         {
             " Process info unavailable (NVML)"
+        } else if ctx.model.gpus().iter().any(|g| !g.latest.nvml_visible) {
+            " Process list incomplete (NVML)"
         } else {
             " No active GPU jobs"
         };
@@ -1085,6 +1087,23 @@ mod tests {
 
         let partial = vec![nic(Some(400.0)), nic(None)];
         assert_eq!(format_nic_meta(&partial, 20), " \u{b7} 2 NICs");
+    }
+
+    #[test]
+    fn incomplete_process_queries_cannot_establish_an_idle_node() {
+        use crate::model::Model;
+        use crate::snapshot::{GpuSample, Snapshot};
+        use crate::views::ViewState;
+
+        let mut model = Model::new();
+        model.ingest(Snapshot {
+            processes: ProcessList::Listed(Vec::new()),
+            gpus: vec![GpuSample::default()],
+            ..Snapshot::default()
+        });
+        let state = ViewState::default();
+        let lines = build_jobs_panel_lines(&RenderCtx::new(&model, &state), 60);
+        assert!(lines[0].plain_text().contains("Process list incomplete"));
     }
 
     #[test]

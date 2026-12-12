@@ -35,7 +35,9 @@ pub struct App {
     live_model: Model,
     frozen_model: Option<Model>,
     state: ViewState,
-    profiling_enabled: bool,
+    confirmed_profiling: bool,
+    requested_profiling: bool,
+    pending_profiling: usize,
     last_frame: ScreenFrame,
 }
 
@@ -57,7 +59,9 @@ impl App {
                 depth,
                 ..ViewState::default()
             },
-            profiling_enabled: true,
+            confirmed_profiling: true,
+            requested_profiling: true,
+            pending_profiling: 0,
             last_frame: ScreenFrame::default(),
         }
     }
@@ -91,10 +95,14 @@ impl App {
         &mut self.state
     }
 
-    /// Returns whether `DCGM` profiling counter watches are currently enabled.
+    /// Returns the latest requested profiling state until the sampler confirms all changes.
     #[must_use]
     pub const fn profiling_enabled(&self) -> bool {
-        self.profiling_enabled
+        if self.pending_profiling == 0 {
+            self.confirmed_profiling
+        } else {
+            self.requested_profiling
+        }
     }
 
     /// Returns the most recently rendered [`ScreenFrame`].
@@ -113,9 +121,15 @@ impl App {
 
     /// Reconciles [`Self::profiling_enabled`] with the sampler thread's [`Source::set_profiling`](crate::source::Source::set_profiling) outcome.
     pub fn on_profiling_result(&mut self, requested: bool, result: &Result<(), SourceError>) {
-        if result.is_err() {
-            self.profiling_enabled = !requested;
+        // The sampler replies in order, so only successful requests change the confirmed state.
+        self.pending_profiling = self.pending_profiling.saturating_sub(1);
+        if result.is_ok() {
+            self.confirmed_profiling = requested;
         }
+    }
+
+    pub(super) const fn cancel_pending_profiling(&mut self) {
+        self.pending_profiling = 0;
     }
 
     /// Renders a frame of `width × height` cells at `clock`, storing and returning [`Self::last_frame`].
@@ -171,8 +185,9 @@ impl App {
             KeyCode::Char(' ') => self.toggle_pause(),
             KeyCode::Char('c') => self.state.cycle_scheme(),
             KeyCode::Char('p') => {
-                self.profiling_enabled = !self.profiling_enabled;
-                return AppAction::SetProfiling(self.profiling_enabled);
+                self.requested_profiling = !self.profiling_enabled();
+                self.pending_profiling += 1;
+                return AppAction::SetProfiling(self.requested_profiling);
             }
             KeyCode::Char('q') => return AppAction::Quit,
             _ => {}
@@ -533,6 +548,28 @@ mod tests {
             AppAction::Quit
         );
         assert_eq!(app.state().scheme, ColorScheme::Metric);
+    }
+
+    #[test]
+    fn overlapping_profiling_requests_reconcile_to_the_last_success() {
+        let toggle = key_press(KeyCode::Char('p'));
+        let ok = Ok(());
+        let err = Err(SourceError::HostEngineLost);
+        for (release, enable, expected) in [
+            (&err, &err, true),
+            (&ok, &err, false),
+            (&err, &ok, true),
+            (&ok, &ok, true),
+        ] {
+            let mut app = App::default();
+            assert_eq!(app.handle_key(toggle), AppAction::SetProfiling(false));
+            assert_eq!(app.handle_key(toggle), AppAction::SetProfiling(true));
+            app.on_profiling_result(false, release);
+            assert!(app.profiling_enabled());
+            app.on_profiling_result(true, enable);
+            assert_eq!(app.profiling_enabled(), expected);
+            assert_eq!(app.handle_key(toggle), AppAction::SetProfiling(!expected));
+        }
     }
 
     #[test]

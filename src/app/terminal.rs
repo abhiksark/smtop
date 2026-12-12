@@ -194,7 +194,9 @@ fn drain_input_batch<E: EventSource>(
         match app.handle_terminal_event(&ev) {
             AppAction::Continue => {}
             AppAction::SetProfiling(on) => {
-                let _ = sampler.set_profiling(on);
+                if !sampler.set_profiling(on) {
+                    app.cancel_pending_profiling();
+                }
             }
             AppAction::Quit => return Ok(true),
         }
@@ -418,6 +420,25 @@ mod tests {
         });
         let _ = demo.sample();
         Sampler::spawn(Box::new(demo), Duration::from_millis(20))
+    }
+
+    #[test]
+    fn unsent_profiling_toggle_keeps_the_confirmed_state() {
+        let mut app = App::default();
+        let mut sampler = demo_sampler(1);
+        sampler.shutdown();
+        let mut events = ScriptedEvents::new([ScriptStep::Event(key('p'))]);
+        assert!(events.poll(Duration::ZERO).unwrap());
+        let mut dirty = false;
+        drain_input_batch(
+            &mut app,
+            &sampler,
+            &mut events,
+            &AtomicBool::new(false),
+            &mut dirty,
+        )
+        .unwrap();
+        assert!(app.profiling_enabled());
     }
 
     #[test]

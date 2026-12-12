@@ -104,6 +104,12 @@ cargo install --locked smtop
 cargo binstall smtop
 ```
 
+To try the 0.2.0 release candidate, specify the exact version.
+
+```sh
+cargo install --locked smtop --version '=0.2.0-rc.1'
+```
+
 ### From Git
 
 Build and install the latest `main` (or a release tag) directly from GitHub:

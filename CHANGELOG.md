@@ -10,6 +10,28 @@ The format is based on [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+## [0.2.0-rc.1] - 2026-12-12
+
+### Added
+
+- Overview, Detail and Why now identify ranks that lag behind their peers and explain likely causes, including throttling, link errors and load imbalance.
+- Alerts now report sustained rank stalls and collective spin-waits. Ranks on separate MIG slices of the same GPU can raise independent alerts.
+
+### Fixed
+
+- History, idle warnings, stall detection and counter rates use elapsed time across polling intervals. A new job no longer inherits the previous job's history or idle time.
+- Commands sharing a Slurm parent keep separate, stable identities. Unmapped processes stay separate, and jobs sharing a GPU no longer each receive its full memory total.
+- DCGM discovers new MIG slices and retries failed watches. A valid slice reading counts even when the parent GPU has no profiling data.
+- Incomplete NVML queries preserve known processes and flag missing data. Aggregate NVLink readings remain visible without estimated per-link values.
+- Wrapped alerts keep the selection visible. Cleared alerts are labeled during retention, and failed profiling toggles preserve the last confirmed state.
+- Inactive InfiniBand ports no longer hide active Ethernet interfaces.
+
+### Rust API changes
+
+- Update exhaustive matches on `AlertKey` for `JobStraggler`, `JobSpinWait` and `GpuSpinWait`, and on `HintKind` for `ThermalSlowdown` and `SpinWait`.
+- When constructing a `Job`, initialize `stragglers` and `spin_wait_gpus` with empty vectors. `GpuHistory`, `HintMedians` and `WhyReport` also have new fields.
+- `HISTORY_LEN` is now 6,000, the maximum number of observations in ten minutes at 100 ms intervals. Use `Model::timestamps()` to determine the actual time span.
+
 ## [0.1.0] - 2026-12-11
 
 ### Changed
@@ -68,7 +90,8 @@ The format is based on [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.
 - The repository foundation: build tooling, continuous integration, license, contribution and security documents.
 - `smtop doctor`, which prints a node report to attach to bug reports.
 
-[Unreleased]: https://github.com/abhiksark/smtop/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/abhiksark/smtop/compare/v0.2.0-rc.1...HEAD
+[0.2.0-rc.1]: https://github.com/abhiksark/smtop/compare/v0.1.0...v0.2.0-rc.1
 [0.1.0]: https://github.com/abhiksark/smtop/compare/v0.1.0-alpha.4...v0.1.0
 [0.1.0-alpha.4]: https://github.com/abhiksark/smtop/compare/v0.1.0-alpha.3...v0.1.0-alpha.4
 [0.1.0-alpha.3]: https://github.com/abhiksark/smtop/compare/v0.1.0-alpha.2...v0.1.0-alpha.3

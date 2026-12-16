@@ -4,6 +4,9 @@
 
 //! 2-second timeline bucketing, synchronized idle (`▲`) markers, and workload pattern notes.
 
+use std::ops::{AddAssign, Div};
+use std::time::{Duration, SystemTime};
+
 use crate::model::alerts::IdleJobHold;
 use crate::model::jobs::format_gpu_list;
 use crate::model::ring::{Ring, median_f64};
@@ -66,89 +69,105 @@ pub struct TimelineReport {
     pub note: Option<PatternNote>,
 }
 
-fn slot_to_ring_index(len: usize, total_slots: usize, slot: usize) -> Option<usize> {
-    if total_slots <= len {
-        Some(len - total_slots + slot)
-    } else {
-        let pad = total_slots - len;
-        slot.checked_sub(pad)
+/// The newest timestamp is the right edge, even for rings that joined late.
+#[derive(Clone, Copy)]
+pub(crate) struct TimeWindow<'a> {
+    timestamps: Option<&'a Ring<SystemTime>>,
+    samples: usize,
+}
+
+impl<'a> TimeWindow<'a> {
+    const ONE_HZ: Self = Self {
+        timestamps: None,
+        samples: usize::MAX,
+    };
+
+    pub(crate) fn new(timestamps: &'a Ring<SystemTime>, samples: usize) -> Self {
+        Self {
+            timestamps: Some(timestamps),
+            samples: samples.min(timestamps.len()),
+        }
+    }
+
+    fn age(self, offset: usize) -> Duration {
+        let Some(ts) = self.timestamps else {
+            return Duration::from_secs(offset as u64);
+        };
+        ts.latest()
+            .zip(ts.get(ts.len() - 1 - offset))
+            .and_then(|(now, then)| now.duration_since(*then).ok())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn means<T>(
+        self,
+        values: impl DoubleEndedIterator<Item = Option<T>>,
+        columns: usize,
+        seconds: u64,
+    ) -> Vec<Option<T>>
+    where
+        T: Copy + Default + AddAssign + Div<Output = T> + From<f32>,
+    {
+        let mut out = vec![None; columns];
+        let mut previous = columns;
+        let mut sum = T::default();
+        let mut count = 0.0_f32;
+        for (offset, value) in values.rev().take(self.samples).enumerate() {
+            let age = self.age(offset).as_secs() / seconds;
+            let Ok(bucket) = usize::try_from(age) else {
+                break;
+            };
+            if bucket >= columns {
+                break;
+            }
+            let Some(v) = value else { continue };
+            if bucket != previous {
+                sum = T::default();
+                count = 0.0;
+                previous = bucket;
+            }
+            sum += v;
+            count += 1.0;
+            out[columns - 1 - bucket] = Some(sum / T::from(count));
+        }
+        out
+    }
+
+    pub(crate) fn heat(self, ring: &Ring<Option<f32>>, columns: usize) -> Vec<Option<f32>> {
+        self.means(ring.iter().copied(), columns, 2)
     }
 }
 
-/// Buckets `Option<f32>` history into `columns` 2-second cells aligned to the newest sample,
-/// preserving `None` gaps and left-padding missing history with `None`.
+/// Buckets one-Hz history in two-second cells, preserving gaps.
 #[must_use]
 pub fn bucket_2s_opt_f32(ring: &Ring<Option<f32>>, columns: usize) -> Vec<Option<f32>> {
-    let len = ring.len();
-    let total_slots = columns.saturating_mul(BUCKET_SAMPLES);
-    let mut out = Vec::with_capacity(columns);
-    for col in 0..columns {
-        let a = slot_to_ring_index(len, total_slots, col * 2)
-            .and_then(|i| ring.get(i).copied().flatten());
-        let b = slot_to_ring_index(len, total_slots, col * 2 + 1)
-            .and_then(|i| ring.get(i).copied().flatten());
-        out.push(match (a, b) {
-            (Some(x), Some(y)) => Some((x + y) * 0.5),
-            (Some(x), None) | (None, Some(x)) => Some(x),
-            (None, None) => None,
-        });
-    }
-    out
+    TimeWindow::ONE_HZ.heat(ring, columns)
 }
 
-/// Buckets `f32` history into `columns` 2-second cells aligned to the newest sample.
+/// Buckets one-Hz history in two-second cells.
 #[must_use]
 pub fn bucket_2s_f32(ring: &Ring<f32>, columns: usize) -> Vec<Option<f32>> {
-    let len = ring.len();
-    let total_slots = columns.saturating_mul(BUCKET_SAMPLES);
-    let mut out = Vec::with_capacity(columns);
-    for col in 0..columns {
-        let a = slot_to_ring_index(len, total_slots, col * 2).and_then(|i| ring.get(i).copied());
-        let b =
-            slot_to_ring_index(len, total_slots, col * 2 + 1).and_then(|i| ring.get(i).copied());
-        out.push(match (a, b) {
-            (Some(x), Some(y)) => Some((x + y) * 0.5),
-            (Some(x), None) | (None, Some(x)) => Some(x),
-            (None, None) => None,
-        });
-    }
-    out
+    TimeWindow::ONE_HZ.means(ring.iter().copied().map(Some), columns, 2)
 }
 
-/// Buckets `f64` history into `columns` 2-second cells aligned to the newest sample.
+/// Buckets one-Hz history in two-second cells.
 #[must_use]
 pub fn bucket_2s_f64(ring: &Ring<f64>, columns: usize) -> Vec<Option<f64>> {
-    let len = ring.len();
-    let total_slots = columns.saturating_mul(BUCKET_SAMPLES);
-    let mut out = Vec::with_capacity(columns);
-    for col in 0..columns {
-        let a = slot_to_ring_index(len, total_slots, col * 2).and_then(|i| ring.get(i).copied());
-        let b =
-            slot_to_ring_index(len, total_slots, col * 2 + 1).and_then(|i| ring.get(i).copied());
-        out.push(match (a, b) {
-            (Some(x), Some(y)) => Some((x + y) * 0.5),
-            (Some(x), None) | (None, Some(x)) => Some(x),
-            (None, None) => None,
-        });
-    }
-    out
+    TimeWindow::ONE_HZ.means(ring.iter().copied().map(Some), columns, 2)
 }
 
-fn compute_sync_idle(followed_sm_rings: &[&Ring<Option<f32>>], columns: usize) -> Vec<bool> {
-    if columns == 0 || followed_sm_rings.is_empty() {
-        return vec![false; columns];
+fn compute_sync_idle(
+    window: TimeWindow<'_>,
+    rings: &[&Ring<Option<f32>>],
+    columns: usize,
+) -> Vec<bool> {
+    let mut idle = vec![!rings.is_empty(); columns];
+    for ring in rings {
+        for (flag, sm) in idle.iter_mut().zip(window.heat(ring, columns)) {
+            *flag &= sm.is_some_and(|v| v < SYNC_IDLE_THRESHOLD);
+        }
     }
-    let series: Vec<Vec<Option<f32>>> = followed_sm_rings
-        .iter()
-        .map(|ring| bucket_2s_opt_f32(ring, columns))
-        .collect();
-    (0..columns)
-        .map(|col| {
-            series
-                .iter()
-                .all(|s| matches!(s[col], Some(v) if v < SYNC_IDLE_THRESHOLD))
-        })
-        .collect()
+    idle
 }
 
 fn idle_hold_note(hold: &IdleJobHold) -> PatternNote {
@@ -171,49 +190,48 @@ fn idle_hold_note(hold: &IdleJobHold) -> PatternNote {
     clippy::cast_precision_loss
 )]
 fn detect_periodic_note(
-    gpu_count: usize,
+    window: TimeWindow<'_>,
     followed_sm_rings: &[&Ring<Option<f32>>],
     host_disk_write: &Ring<f64>,
 ) -> Option<PatternNote> {
-    let full_cols = followed_sm_rings
+    let gpu_count = followed_sm_rings.len();
+    let samples = followed_sm_rings
         .iter()
         .map(|r| r.len())
-        .max()
-        .unwrap_or(0)
-        .div_ceil(BUCKET_SAMPLES);
-    if full_cols < 2 || gpu_count == 0 {
-        return None;
-    }
-
-    let full_idle = compute_sync_idle(followed_sm_rings, full_cols);
+        .min()?
+        .min(window.samples);
     let mut starts = Vec::new();
-    for (idx, &is_idle) in full_idle.iter().enumerate() {
-        let prev_idle = idx > 0 && full_idle[idx - 1];
-        if is_idle && !prev_idle {
-            starts.push(idx);
-        }
-    }
-
-    if starts.len() < 2 {
-        return None;
-    }
-
-    let first_start = starts[0];
-    let last_start = starts[starts.len() - 1];
-    let mean_cols = ((last_start - first_start) as f64) / ((starts.len() - 1) as f64);
-    let period_secs = (mean_cols * (BUCKET_SAMPLES as f64)).round() as u64;
-
-    let disk_cols = bucket_2s_f64(host_disk_write, full_cols);
-    let median_disk = median_f64(disk_cols.iter().flatten().copied()).unwrap_or(0.0);
-
+    let mut was_idle = false;
     let mut idle_disk_sum = 0.0_f64;
     let mut idle_disk_count = 0.0_f64;
-    for (is_idle, disk_val) in full_idle.iter().copied().zip(disk_cols.iter().copied()) {
-        if is_idle && let Some(val) = disk_val {
+    // Measure transitions on the actual sample clock, independent of display resolution.
+    for offset in (0..samples).rev() {
+        let idle = followed_sm_rings.iter().try_fold(true, |all_idle, ring| {
+            let sm = (*ring.get(ring.len() - 1 - offset)?)?;
+            Some(all_idle && sm < SYNC_IDLE_THRESHOLD)
+        });
+        let Some(idle) = idle else { continue };
+        if idle && !was_idle {
+            starts.push(window.age(offset));
+        }
+        was_idle = idle;
+        if idle
+            && let Some(index) = host_disk_write.len().checked_sub(1 + offset)
+            && let Some(&val) = host_disk_write.get(index)
+        {
             idle_disk_sum += val;
             idle_disk_count += 1.0;
         }
     }
+    if starts.len() < 2 {
+        return None;
+    }
+    let elapsed = starts.first()?.checked_sub(*starts.last()?)?;
+    let period_secs = (elapsed.as_secs_f64() / (starts.len() - 1) as f64).round() as u64;
+    if period_secs == 0 {
+        return None;
+    }
+    let median_disk = median_f64(host_disk_write.iter_last(samples).copied()).unwrap_or(0.0);
     let mean_idle_disk = if idle_disk_count > 0.0 {
         idle_disk_sum / idle_disk_count
     } else {
@@ -250,8 +268,7 @@ fn detect_periodic_note(
     }
 }
 
-/// Computes synchronized idle (`▲`) markers and detects checkpointing, periodic idle,
-/// or 5-minute idle-holding-memory pattern notes.
+/// Computes synchronized idle markers and pattern notes for histories sampled at 1 Hz.
 #[must_use]
 pub fn analyze_timeline(
     selected_job_root: Option<u32>,
@@ -261,7 +278,27 @@ pub fn analyze_timeline(
     idle_holds: &[IdleJobHold],
     display_columns: usize,
 ) -> TimelineReport {
-    let sync_idle = compute_sync_idle(followed_sm_rings, display_columns);
+    analyze_window(
+        TimeWindow::ONE_HZ,
+        selected_job_root,
+        followed_gpus,
+        followed_sm_rings,
+        host_disk_write,
+        idle_holds,
+        display_columns,
+    )
+}
+
+pub(super) fn analyze_window(
+    window: TimeWindow<'_>,
+    selected_job_root: Option<u32>,
+    followed_gpus: &[u32],
+    followed_sm_rings: &[&Ring<Option<f32>>],
+    host_disk_write: &Ring<f64>,
+    idle_holds: &[IdleJobHold],
+    display_columns: usize,
+) -> TimelineReport {
+    let sync_idle = compute_sync_idle(window, followed_sm_rings, display_columns);
 
     let direct_idle_note = selected_job_root
         .and_then(|root| {
@@ -272,11 +309,11 @@ pub fn analyze_timeline(
         .map(idle_hold_note);
 
     let note = direct_idle_note
-        .or_else(|| detect_periodic_note(followed_gpus.len(), followed_sm_rings, host_disk_write))
+        .or_else(|| detect_periodic_note(window, followed_sm_rings, host_disk_write))
         .or_else(|| {
             idle_holds
                 .iter()
-                .find(|h| h.all_job_gpus_idle)
+                .find(|h| selected_job_root.is_none() && h.all_job_gpus_idle)
                 .map(idle_hold_note)
         });
 
@@ -447,7 +484,16 @@ mod tests {
         for _ in 0..60 {
             g0.push(Some(0.75));
         }
-        let bg = analyze_timeline(Some(9001), &[0], &[&g0], &disk_w, &[hold], 30);
+        let busy = analyze_timeline(
+            Some(9001),
+            &[0],
+            &[&g0],
+            &disk_w,
+            std::slice::from_ref(&hold),
+            30,
+        );
+        assert_eq!(busy.note, None);
+        let bg = analyze_timeline(None, &[0], &[&g0], &disk_w, &[hold], 30);
         assert_eq!(
             bg.note.unwrap().text,
             "GPU 6-7 stay dark: vllm serve holds memory but its GPUs are idle."

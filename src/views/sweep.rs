@@ -18,7 +18,7 @@ use crate::snapshot::{
 };
 use crate::source::Source;
 use crate::source::demo::{DemoConfig, DemoSource};
-use crate::ui::{CellLine, ColorDepth, ColorScheme};
+use crate::ui::{CellLine, ColorDepth, ColorScheme, HitTarget};
 use crate::views::{ScreenFrame, ViewState, render_screen};
 
 const PREWARM_TICKS: usize = 320;
@@ -144,12 +144,13 @@ fn max_blank_body_run(frame: &ScreenFrame) -> usize {
 fn assert_frame_invariants(
     frame: &ScreenFrame,
     model: &Model,
-    view: ViewId,
-    sel: u32,
+    state: &ViewState,
     w: usize,
     h: usize,
     tag: &str,
 ) {
+    let view = state.view;
+    let sel = state.selected_gpu;
     assert_eq!(frame.lines.len(), h, "{tag}: expected {h} lines");
     for (row_idx, line) in frame.lines.iter().enumerate() {
         assert_eq!(
@@ -199,9 +200,23 @@ fn assert_frame_invariants(
             "{tag}: expected healthy alert line, got `{alert_row}`"
         );
     } else {
+        if view == ViewId::Alerts {
+            let selected = &model.alerts()[state.selected_alert.min(alert_total - 1)];
+            let marker = frame
+                .lines
+                .iter()
+                .find(|line| line.plain_text().contains("▸▲"));
+            assert_eq!(
+                marker.and_then(|line| line.hit_at(2)),
+                Some(HitTarget::OpenGpu(selected.gpu_index)),
+                "{tag}: selected alert marker missing or points to a different GPU"
+            );
+        }
         let shown = alert_row.chars().filter(|&c| c == '\u{25b2}').count();
         let more = parse_number_before(&alert_row, "+", " more").unwrap_or(0);
-        let collapsed = parse_number_before(&alert_row, "\u{25b2} ", " alerts").unwrap_or(0);
+        let collapsed = parse_number_before(&alert_row, "\u{25b2} ", " alerts")
+            .or_else(|| parse_number_before(&alert_row, "\u{25b2} ", " cleared"))
+            .unwrap_or(0);
         assert!(
             shown + more == alert_total || collapsed == alert_total,
             "{tag}: alert count mismatch total={alert_total} shown={shown} more={more} collapsed={collapsed} row=`{alert_row}`"
@@ -254,13 +269,14 @@ fn full_95k_layout_invariant_sweep() {
                 };
                 for &sel in selections {
                     state.selected_gpu = sel;
+                    state.selected_alert = usize::try_from(sel).unwrap();
                     for &view in &ALL_VIEWS {
                         state.view = view;
                         for &w in &SWEEP_WIDTHS {
                             for &h in &SWEEP_HEIGHTS {
                                 let frame = render_screen(model, &state, w, h);
                                 let tag = format!("{view:?} {w}x{h} {case_label} sel={sel}");
-                                assert_frame_invariants(&frame, model, view, sel, w, h, &tag);
+                                assert_frame_invariants(&frame, model, &state, w, h, &tag);
                                 local += 1;
                             }
                         }
@@ -484,7 +500,7 @@ fn assert_degraded_matrix(degraded: &Model, dcgm: DcgmStatus) {
                             paused: sel == 1,
                             clock: "23:59:59".to_owned(),
                             stack: vec![ViewId::Overview],
-                            selected_alert: 0,
+                            selected_alert: usize::try_from(sel).unwrap(),
                         };
                         for &(w, h) in &[(40, 10), (80, 24), (120, 36), (185, 48)] {
                             let frame = render_screen(degraded, &st, w, h);
@@ -598,7 +614,7 @@ fn degraded_pcie_fp8_nvml_paused_and_color_schemes_render_cleanly() {
         .map(CellLine::plain_text)
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(procs_txt.contains("not visible from this session"));
+    assert!(procs_txt.contains("Process list incomplete for GPU 3"));
 
     for (dcgm, procs_mode) in [
         (DcgmStatus::Connected, listed),

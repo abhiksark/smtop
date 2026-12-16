@@ -11,7 +11,7 @@ use crate::layout::{
     TimelineHeights, allocate_timeline, inner_height, inner_width, standard_view_bordered,
     window_start,
 };
-use crate::model::patterns::{bucket_2s_f32, bucket_2s_f64, bucket_2s_opt_f32};
+use crate::model::Ring;
 use crate::model::{GpuState, TimelineMetric};
 use crate::ui::{
     CellLine, CellSpan, GraphSeries, HitTarget, MetricHue, Palette, PanelOpts, ScrollThumb,
@@ -94,22 +94,19 @@ fn render_host_lanes(
     };
 
     let hh = ctx.model.host_history();
-    let cpu_buckets = bucket_2s_f32(&hh.cpu_busy, cw);
+    let window = ctx.model.time_window();
+    let cpu_buckets = window.means(hh.cpu_busy.iter().copied().map(Some), cw, 2);
     #[expect(clippy::cast_possible_truncation)]
-    let write_buckets: Vec<Option<f32>> = bucket_2s_f64(&hh.disk_write_bytes_per_s, cw)
-        .into_iter()
-        .map(|o| o.map(|v| (v.max(0.0) / 1.0e9) as f32))
-        .collect();
-    #[expect(clippy::cast_possible_truncation)]
-    let read_buckets: Vec<Option<f32>> = bucket_2s_f64(&hh.disk_read_bytes_per_s, cw)
-        .into_iter()
-        .map(|o| o.map(|v| (v.max(0.0) / 1.0e9) as f32))
-        .collect();
-    #[expect(clippy::cast_possible_truncation)]
-    let nic_buckets: Vec<Option<f32>> = bucket_2s_f64(&hh.nic_total_bytes_per_s, cw)
-        .into_iter()
-        .map(|o| o.map(|v| (v.max(0.0) / 1.0e9) as f32))
-        .collect();
+    let throughput = |ring: &Ring<f64>| {
+        window
+            .means(ring.iter().copied().map(Some), cw, 2)
+            .into_iter()
+            .map(|o| o.map(|v| (v.max(0.0) / 1.0e9) as f32))
+            .collect::<Vec<_>>()
+    };
+    let write_buckets = throughput(&hh.disk_write_bytes_per_s);
+    let read_buckets = throughput(&hh.disk_read_bytes_per_s);
+    let nic_buckets = throughput(&hh.nic_total_bytes_per_s);
 
     let cpu_now = hh.cpu_busy.latest().copied().map_or_else(
         || "\u{2013}".to_owned(),
@@ -204,15 +201,11 @@ fn render_avg_graphs(
     let mut backing: Vec<(String, Vec<f32>, MetricHue, String)> =
         Vec::with_capacity(ordered_metrics.len());
     for m in ordered_metrics {
-        let raw = ctx.model.job_average_history(ctx.selected_gpu, m, samples);
-        let rd = raw.last().copied().flatten().map_or_else(
+        let (vals, latest) = ctx.model.job_average_graph(ctx.selected_gpu, m, samples);
+        let rd = latest.map_or_else(
             || "  \u{2013}".to_owned(),
             |v| format!("{:>3}%", round_pct_f32(v)),
         );
-        let vals: Vec<f32> = raw
-            .into_iter()
-            .map(|x| x.unwrap_or(0.0).clamp(0.0, 1.0))
-            .collect();
         let label = if lab >= 9 {
             m.label()
                 .strip_suffix(" active")
@@ -260,7 +253,7 @@ fn push_gpu_heat_bands(
     for gpu in gpus.iter().skip(st).take(tl.visible_gpus) {
         let on = gpu.index == ctx.selected_gpu;
         let ring = gpu.history.metric(active_metric);
-        let buckets = bucket_2s_opt_f32(ring, cw);
+        let buckets = ctx.model.time_window().heat(ring, cw);
         let strip = heat_strip_spans(&buckets, ctx.state.scheme, ctx.state.depth, active_hue);
         let cur = ring.latest().copied().flatten();
         let right_spans = format_right_gpu_readout(cur, &buckets, right, &pal);

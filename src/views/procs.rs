@@ -253,26 +253,24 @@ fn collect_proc_rows(ctx: &RenderCtx<'_>) -> Vec<ProcRow> {
 
     if matches!(snap.processes, ProcessList::Unavailable) {
         return vec![ProcRow::Notice {
-            text: " Process information unavailable (NVML could not be loaded).".to_owned(),
+            text: " Process information unavailable (NVML).".to_owned(),
             gpus: Vec::new(),
         }];
     }
 
     let mut rows = Vec::new();
-    for job in ctx.model.jobs() {
-        push_job_rows(job, &mut rows);
-    }
-
+    // Scrolling targets the first row on a GPU, including a partially listed one.
     for gpu in ctx.model.gpus() {
         if !gpu.latest.nvml_visible {
             rows.push(ProcRow::Notice {
-                text: format!(
-                    " processes on GPU {} not visible from this session",
-                    gpu.index
-                ),
+                text: format!(" Process list incomplete for GPU {} (NVML).", gpu.index),
                 gpus: vec![gpu.index],
             });
         }
+    }
+
+    for job in ctx.model.jobs() {
+        push_job_rows(job, &mut rows);
     }
 
     if rows.is_empty() {
@@ -558,6 +556,65 @@ pub(crate) fn render_processes(
 mod tests {
     use super::*;
     use crate::ui::ColorDepth;
+
+    #[test]
+    fn process_notices_distinguish_missing_partial_and_empty_lists() {
+        use crate::layout::ViewId;
+        use crate::model::Model;
+        use crate::snapshot::{DcgmStatus, GpuProcess, GpuSample, Snapshot};
+        use crate::views::{ViewState, render_screen};
+
+        let render = |processes, visible| {
+            let mut model = Model::new();
+            model.ingest(Snapshot {
+                dcgm: DcgmStatus::Connected,
+                processes,
+                gpus: vec![
+                    GpuSample {
+                        uuid: "GPU-0".into(),
+                        nvml_visible: true,
+                        ..GpuSample::default()
+                    },
+                    GpuSample {
+                        uuid: "GPU-1".into(),
+                        index: 1,
+                        nvml_visible: visible,
+                        ..GpuSample::default()
+                    },
+                ],
+                ..Snapshot::default()
+            });
+            let state = ViewState {
+                view: ViewId::Processes,
+                selected_gpu: 1,
+                ..ViewState::default()
+            };
+            render_screen(&model, &state, 80, 24)
+                .lines
+                .iter()
+                .map(CellLine::plain_text)
+                .collect::<String>()
+        };
+
+        let failed = render(ProcessList::Unavailable, false);
+        assert!(failed.contains("Process information unavailable"));
+        assert!(!failed.contains("could not be loaded"));
+        let partial = render(ProcessList::Listed(Vec::new()), false);
+        assert!(partial.contains("Process list incomplete for GPU 1"));
+        assert!(!partial.contains("No GPU processes running"));
+        let jobs = (1000..1030)
+            .map(|pid| GpuProcess {
+                pid,
+                gpu_uuid: "GPU-1".into(),
+                ..GpuProcess::default()
+            })
+            .collect();
+        let partial = render(ProcessList::Listed(jobs), false);
+        assert!(partial.contains("Process list incomplete for GPU 1"));
+        assert!(partial.contains("1000"));
+        let idle = render(ProcessList::Listed(Vec::new()), true);
+        assert!(idle.contains("No GPU processes running"));
+    }
 
     #[test]
     fn pid_column_keeps_gap_before_user_for_seven_digit_pids() {

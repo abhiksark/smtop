@@ -17,8 +17,10 @@ pub const ALERT_HOLD_DURATION: Duration = Duration::from_secs(60);
 /// Sample count for 1-minute rolling checks (60 samples at 1 Hz).
 pub const MINUTE_WINDOW: usize = 60;
 
-/// Consecutive idle samples required for the 5-minute idle-holding-memory alert (300 at 1 Hz).
+/// Number of one-second intervals in the five-minute idle window.
 pub const IDLE_HOLD_SAMPLES: usize = 300;
+
+pub(super) const IDLE_DURATION: Duration = Duration::from_secs(IDLE_HOLD_SAMPLES as u64);
 
 /// `SM` active upper bound (`2%`) considered idle for the 5-minute memory-hold alert.
 pub const IDLE_SM_THRESHOLD: f32 = 0.02;
@@ -72,17 +74,17 @@ pub enum AlertKey {
         /// `DCGM` `GPU` index.
         gpu: u32,
     },
-    /// Software power cap active in more than 20% of the last 60 samples.
+    /// Software power cap active in more than 20% of the last minute.
     PowerCap {
         /// `DCGM` `GPU` index.
         gpu: u32,
     },
-    /// Software or hardware thermal slowdown active in the last 60 samples.
+    /// Software or hardware thermal slowdown active in the last minute.
     Thermal {
         /// `DCGM` `GPU` index.
         gpu: u32,
     },
-    /// Rising `NVLink` error counter on one link over the last 60 samples.
+    /// Rising `NVLink` error counter on one link over the last minute.
     NvlinkError {
         /// `DCGM` `GPU` index.
         gpu: u32,
@@ -99,19 +101,21 @@ pub enum AlertKey {
         /// Job root process id.
         root_pid: u32,
     },
-    /// Within-job straggler `GPU` persisting for 30 consecutive ticks.
+    /// Within-job straggler `GPU` persisting for 30 seconds.
     JobStraggler {
         /// Job root process id.
         root_pid: u32,
         /// Lagging `DCGM` `GPU` index.
         gpu: u32,
+        /// Distinguishes lagging ranks on different slices of the same physical device.
+        rank: Option<u32>,
     },
-    /// Job `GPU`s stuck in collective `spin-wait` for 30 consecutive ticks.
+    /// Job `GPU`s stuck in collective `spin-wait` for 30 seconds.
     JobSpinWait {
         /// Job root process id.
         root_pid: u32,
     },
-    /// Unattributed `GPU` stuck in `spin-wait` for 30 consecutive ticks (when processes are hidden).
+    /// Unattributed `GPU` stuck in `spin-wait` for 30 seconds (when processes are hidden).
     GpuSpinWait {
         /// `DCGM` `GPU` index.
         gpu: u32,
@@ -139,18 +143,18 @@ pub struct Alert {
     pub last_active_at: SystemTime,
 }
 
-/// Per-link `NVLink` error deltas and per-minute rates over the last 60 samples.
+/// Per-link `NVLink` error deltas and per-minute rates over the last minute.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LinkErrorRates {
     /// `NVLink` link number.
     pub link: u8,
-    /// Replay error delta over the 60-sample window.
+    /// Replay error delta over the last minute.
     pub replay_delta: u64,
-    /// Recovery error delta over the 60-sample window.
+    /// Recovery error delta over the last minute.
     pub recovery_delta: u64,
-    /// Data `CRC` error delta over the 60-sample window.
+    /// Data `CRC` error delta over the last minute.
     pub data_crc_delta: u64,
-    /// Flit `CRC` error delta over the 60-sample window.
+    /// Flit `CRC` error delta over the last minute.
     pub flit_crc_delta: u64,
     /// Replay errors per minute.
     pub replays_per_min: f64,
@@ -163,7 +167,7 @@ pub struct LinkErrorRates {
 }
 
 impl LinkErrorRates {
-    /// Whether any error counter rose on this link over the 60-sample window.
+    /// Whether any error counter rose on this link over the last minute.
     #[must_use]
     pub const fn has_errors(&self) -> bool {
         self.replay_delta > 0
@@ -196,7 +200,7 @@ impl LinkErrorRates {
     }
 }
 
-/// Summary of a job whose `GPU`s have been idle (`sm_active < 0.02`) for 300 consecutive samples
+/// Summary of a job whose `GPU`s have been idle (`sm_active < 0.02`) for five minutes
 /// while holding framebuffer memory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IdleJobHold {
@@ -221,13 +225,13 @@ pub struct GpuAlertInput<'a> {
     pub reconnecting: bool,
     /// New `XID` code seen since startup on this tick, if any.
     pub new_xid: Option<u64>,
-    /// Fraction (`0.0..=1.0`) of non-blank samples in the last 60 ticks with `SW_POWER_CAP`.
+    /// Fraction (`0.0..=1.0`) of non-blank samples in the last minute with `SW_POWER_CAP`.
     pub power_cap_fraction_60s: f32,
-    /// Whether `SW_THERMAL` or `HW_THERMAL` was active in the last 60 ticks.
+    /// Whether `SW_THERMAL` or `HW_THERMAL` was active in the last minute.
     pub thermal_60s: bool,
-    /// Whether `HW_SLOWDOWN` or `HW_POWER_BRAKE` was active in the last 60 ticks.
+    /// Whether `HW_SLOWDOWN` or `HW_POWER_BRAKE` was active in the last minute.
     pub hw_slowdown_60s: bool,
-    /// Computed 60-sample `NVLink` error rates per link.
+    /// Computed per-minute `NVLink` error rates per link.
     pub link_rates: &'a [LinkErrorRates],
 }
 
@@ -298,63 +302,50 @@ pub fn window_for_duration(
 
 /// Computes per-minute `NVLink` error rate and delta for one cumulative counter ring.
 #[must_use]
-#[allow(clippy::cast_precision_loss)]
 pub fn counter_rate_per_min(
     counter_history: &Ring<Option<u64>>,
     timestamps: &Ring<SystemTime>,
 ) -> (u64, f64) {
-    let mut first: Option<(u64, SystemTime)> = None;
-    let mut last: Option<(u64, SystemTime)> = None;
-    let mut count = 0usize;
-
-    let time_win = window_for_duration(timestamps, Duration::from_secs(60), true);
-    let window = time_win
-        .max(2)
-        .min(counter_history.len())
-        .min(timestamps.len());
-    for (val_opt, &ts) in counter_history
-        .iter_last(window)
-        .zip(timestamps.iter_last(window))
-    {
-        if let Some(val) = *val_opt {
-            if first.is_none() {
-                first = Some((val, ts));
-            }
-            last = Some((val, ts));
-            count += 1;
-        }
-    }
-
-    if count < 2 {
-        return (0, 0.0);
-    }
-    let (Some((first_val, first_ts)), Some((last_val, last_ts))) = (first, last) else {
-        return (0, 0.0);
-    };
-
-    let delta = last_val.saturating_sub(first_val);
-    if delta == 0 {
-        return (0, 0.0);
-    }
-
-    let elapsed_secs = last_ts
-        .duration_since(first_ts)
-        .unwrap_or(Duration::ZERO)
-        .as_secs_f64();
-    let rate = if elapsed_secs > 60.0 || (count >= 5 && elapsed_secs >= 5.0) {
-        (delta as f64) * (60.0 / elapsed_secs)
-    } else {
-        delta as f64
-    };
-    (delta, rate)
+    let window = window_for_duration(timestamps, Duration::from_secs(60), true);
+    counter_rate_in_window(counter_history, timestamps, window)
 }
 
-/// Checks whether a `GPU`'s `sm_active` ring has at least 300 consecutive samples all `< 0.02`.
+#[allow(clippy::cast_precision_loss)]
+pub(super) fn counter_rate_in_window(
+    counter_history: &Ring<Option<u64>>,
+    timestamps: &Ring<SystemTime>,
+    window: usize,
+) -> (u64, f64) {
+    let window = window.min(counter_history.len());
+    let mut readings = counter_history
+        .iter_last(window)
+        .zip(timestamps.iter_last(window))
+        .filter_map(|(&value, &ts)| value.map(|v| (v, ts)));
+    let Some((mut base, mut start)) = readings.next() else {
+        return (0, 0.0);
+    };
+    let (mut latest, mut end) = (base, start);
+    for (value, ts) in readings {
+        if value < latest || ts < end {
+            // A reset starts a new counter interval.
+            (base, start) = (value, ts);
+        }
+        (latest, end) = (value, ts);
+    }
+    let elapsed = end.duration_since(start).unwrap_or_default().as_secs_f64();
+    if elapsed == 0.0 {
+        return (0, 0.0);
+    }
+    let delta = latest - base;
+    (delta, delta as f64 * 60.0 / elapsed)
+}
+
+/// Checks five minutes of `SM` activity sampled at exactly 1 Hz, including both endpoints.
 #[must_use]
 pub fn is_idle_for_five_minutes(sm_active: &Ring<Option<f32>>) -> bool {
-    sm_active.len() >= IDLE_HOLD_SAMPLES
+    sm_active.len() > IDLE_HOLD_SAMPLES
         && sm_active
-            .iter_last(IDLE_HOLD_SAMPLES)
+            .iter_last(IDLE_HOLD_SAMPLES + 1)
             .all(|sample| matches!(sample, Some(v) if *v < IDLE_SM_THRESHOLD))
 }
 
@@ -369,31 +360,47 @@ where
     S1: std::hash::BuildHasher,
     S2: std::hash::BuildHasher,
 {
+    idle_memory_jobs(jobs, gpu_fb_used, |_, gpu| idle_5m_gpus.contains(&gpu))
+}
+
+pub(super) fn idle_memory_jobs<S: std::hash::BuildHasher>(
+    jobs: &[Job],
+    gpu_fb_used: &HashMap<u32, u64, S>,
+    is_idle: impl Fn(&Job, u32) -> bool,
+) -> Vec<IdleJobHold> {
     let mut out = Vec::new();
     for job in jobs {
         let idle_gpus: Vec<u32> = job
             .gpus
             .iter()
             .copied()
-            .filter(|g| idle_5m_gpus.contains(g))
+            .filter(|&g| is_idle(job, g))
             .collect();
         if idle_gpus.is_empty() {
             continue;
         }
         let all_job_gpus_idle = idle_gpus.len() == job.gpus.len();
-        let proc_mem: u64 = job
-            .ranks
-            .iter()
-            .flat_map(|r| &r.usages)
-            .filter(|u| idle_gpus.contains(&u.gpu_index))
-            .fold(0u64, |acc, u| acc.saturating_add(u.used_bytes.unwrap_or(0)));
-        let held_bytes = if proc_mem > 0 {
-            proc_mem
-        } else {
-            idle_gpus.iter().fold(0u64, |acc, g| {
-                acc.saturating_add(gpu_fb_used.get(g).copied().unwrap_or(0))
-            })
-        };
+        let mut held_bytes = 0u64;
+        for &gpu in &idle_gpus {
+            let known = job
+                .ranks
+                .iter()
+                .flat_map(|r| &r.usages)
+                .filter(|u| u.gpu_index == gpu)
+                .filter_map(|u| u.used_bytes)
+                .reduce(u64::saturating_add);
+            let bytes = known.or_else(|| {
+                // Device memory cannot be apportioned across multiple jobs.
+                if jobs
+                    .iter()
+                    .any(|j| j.root_pid != job.root_pid && j.gpus.contains(&gpu))
+                {
+                    return None;
+                }
+                gpu_fb_used.get(&gpu).copied()
+            });
+            held_bytes = held_bytes.saturating_add(bytes.unwrap_or(0));
+        }
         if held_bytes > 0 {
             out.push(IdleJobHold {
                 root_pid: job.root_pid,
@@ -407,7 +414,7 @@ where
     out
 }
 
-/// Consecutive samples (`30` at 1 Hz) required before firing a sustained straggler or spin-wait alert.
+/// Reference sample count at 1 Hz for the sustained straggler and spin-wait hit ratio.
 pub const STRAGGLER_HOLD_SAMPLES: usize = 30;
 
 /// Summary of a sustained within-job straggler ready to emit an [`Alert`].
@@ -428,7 +435,7 @@ pub struct SustainedSpinWait {
     pub root_pid: Option<u32>,
     /// Optional shortened job name.
     pub job_name: Option<String>,
-    /// Sorted `GPU` indices spinning in barrier wait for `>= 30` ticks.
+    /// Sorted `GPU` indices spinning in barrier wait for at least 30 seconds.
     pub gpus: Vec<u32>,
 }
 
@@ -455,6 +462,7 @@ pub fn append_workload_alerts(
             key: AlertKey::JobStraggler {
                 root_pid: item.root_pid,
                 gpu,
+                rank: item.straggler.local_rank,
             },
             level: AlertLevel::Warn,
             gpu_index: gpu,
@@ -573,7 +581,7 @@ fn evaluate_gpu_alerts(taken_at: SystemTime, input: &GpuAlertInput<'_>, out: &mu
         });
     }
 
-    // Rule 4 (Warn): SW_POWER_CAP active in > 20% of the last 60 samples.
+    // Rule 4 (Warn): SW_POWER_CAP active in > 20% of the last minute.
     if input.power_cap_fraction_60s > POWER_CAP_WARN_THRESHOLD {
         let pct = round_pct(f64::from(input.power_cap_fraction_60s));
         out.push(Alert {
@@ -621,7 +629,7 @@ fn evaluate_gpu_alerts(taken_at: SystemTime, input: &GpuAlertInput<'_>, out: &mu
         });
     }
 
-    // Rule 6 (Warn): NVLink replay, recovery, data CRC, or flit CRC rising over last 60 samples.
+    // Rule 6 (Warn): NVLink replay, recovery, data CRC, or flit CRC rising over last minute.
     for link_rate in input.link_rates {
         if let Some((rate, unit)) = link_rate.dominant_error() {
             let link = link_rate.link;
@@ -861,7 +869,7 @@ mod tests {
         reset_times.push(at_sec(5));
         assert_eq!(counter_rate_per_min(&reset_counts, &reset_times), (0, 0.0));
 
-        // 2-second sampling interval spanning 120s over 60 samples -> normalized per minute.
+        // With only two readings the best available interval is the full 120 seconds.
         let mut slow_counts = Ring::with_capacity(65);
         let mut slow_times = Ring::with_capacity(65);
         slow_counts.push(Some(0));
@@ -871,6 +879,24 @@ mod tests {
         let (d2, r2) = counter_rate_per_min(&slow_counts, &slow_times);
         assert_eq!(d2, 24);
         assert!((r2 - 12.0).abs() < 1e-6);
+
+        for (step, samples, expected_delta) in [(2, 60, 12), (25, 2, 10)] {
+            counts.clear();
+            times.clear();
+            for i in 0..=samples {
+                counts.push(Some(i * step / 5));
+                times.push(at_sec(i * step));
+            }
+            assert_eq!(
+                counter_rate_per_min(&counts, &times),
+                (expected_delta, 12.0)
+            );
+        }
+        times.clear();
+        for _ in 0..3 {
+            times.push(at_sec(5));
+        }
+        assert_eq!(counter_rate_per_min(&counts, &times), (0, 0.0));
     }
 
     fn sample_alert_gpus() -> (Vec<GpuSample>, [LinkErrorRates; 1]) {
@@ -1060,9 +1086,9 @@ mod tests {
     }
 
     #[test]
-    fn five_minute_idle_and_idle_memory_jobs_check_consecutive_samples_and_other_link_errors() {
+    fn one_hz_idle_window_includes_both_endpoints() {
         let mut ring = Ring::with_capacity(310);
-        for _ in 0..299 {
+        for _ in 0..300 {
             ring.push(Some(0.01));
         }
         assert!(!is_idle_for_five_minutes(&ring));
@@ -1075,7 +1101,10 @@ mod tests {
         let mut blanked = ring;
         blanked.push(None);
         assert!(!is_idle_for_five_minutes(&blanked));
+    }
 
+    #[test]
+    fn sole_owner_can_use_device_totals_when_process_memory_is_unknown() {
         let job = Job {
             root_pid: 123,
             root_proc: None,
@@ -1121,7 +1150,10 @@ mod tests {
         assert_eq!(holds.len(), 1);
         assert_eq!(holds[0].held_bytes, 74 * GIB);
         assert!(holds[0].all_job_gpus_idle);
+    }
 
+    #[test]
+    fn dominant_link_errors_respect_counter_kinds() {
         let clean = LinkErrorRates::default();
         assert!(!clean.has_errors());
         assert_eq!(clean.dominant_error(), None);

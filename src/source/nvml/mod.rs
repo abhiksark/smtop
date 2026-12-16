@@ -6,7 +6,7 @@
 //!
 //! `DCGM` discovers every physical `GPU` on the host and samples profiling
 //! counters, clocks, temperatures, power, and link traffic. [`NvmlReader`]
-//! enriches those [`GpuSample`] entries by `UUID` with static [`Capacity`]
+//! enriches those [`GpuSample`] entries by `UUID` with [`Capacity`]
 //! (`NVLink` active link count, per-link speed in MB/s, memory bus width),
 //! `MIG` slice framebuffer memory, and running compute processes with the
 //! driver's per-process utilization share.
@@ -16,6 +16,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::time::{Duration, Instant};
 
 use nvml_wrapper::Nvml;
 use nvml_wrapper::enums::device::{SampleValue, UsedGpuMemory};
@@ -136,13 +137,15 @@ impl DeviceOps for nvml_wrapper::Device<'_> {
 
 /// Stateful `NVML` enrichment reader.
 ///
-/// Caches static per-`UUID` [`Capacity`] values and tracks the latest process
+/// Caches per-`UUID` [`Capacity`] values and tracks the latest process
 /// utilization timestamp per `GPU` across sampling ticks. When `NVML` cannot be
 /// loaded or initialized, the reader runs in an unavailable mode so `DCGM` and
 /// host metrics continue uninterrupted.
 pub struct NvmlReader {
     backend: Option<Box<dyn Backend>>,
     caps_cache: HashMap<String, Capacity>,
+    caps_polls_left: u8,
+    caps_refreshed: Instant,
     last_util_ts: HashMap<String, u64>,
 }
 
@@ -152,7 +155,7 @@ impl fmt::Debug for NvmlReader {
             .field("available", &self.backend.is_some())
             .field("cached_gpus", &self.caps_cache.len())
             .field("tracked_util_gpus", &self.last_util_ts.len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -193,9 +196,9 @@ impl NvmlReader {
     /// [`ProcessList`] for this tick.
     ///
     /// `GPU` entries are matched strictly by `UUID`, never by device index.
-    /// Any `GPU` not visible in `NVML` has `nvml_visible` set to `false` and
-    /// inherits [`Capacity`] from a visible `GPU` with the same product name
-    /// when one exists.
+    /// `nvml_visible` means the process query succeeded for the parent or
+    /// for every known `MIG` slice this tick. Partial results are retained.
+    /// Only devices without an `NVML` handle inherit [`Capacity`] from peers.
     pub fn enrich(&mut self, gpus: &mut [GpuSample]) -> ProcessList {
         let Some(backend) = self.backend.as_deref() else {
             mark_all_unavailable(gpus);
@@ -219,18 +222,29 @@ impl NvmlReader {
 
         let mut model_caps: HashMap<String, Capacity> = HashMap::new();
         let mut processes: Vec<GpuProcess> = Vec::new();
+        let mut any_listed = false;
+
+        // Limit full link scans to once per ten polls, or ten seconds on slow samplers.
+        let refresh =
+            self.caps_polls_left == 0 || self.caps_refreshed.elapsed() >= Duration::from_secs(10);
+        if refresh {
+            self.caps_polls_left = 10;
+            self.caps_refreshed = Instant::now();
+        }
+        self.caps_polls_left -= 1;
 
         for gpu in gpus.iter_mut() {
             let Some(dev) = visible_by_uuid.get(&gpu.uuid) else {
                 gpu.nvml_visible = false;
                 continue;
             };
-            gpu.nvml_visible = true;
-
-            let caps = if let Some(&cached) = self.caps_cache.get(&gpu.uuid) {
-                cached
+            let cached = self.caps_cache.get(&gpu.uuid).copied();
+            let caps = if let Some(caps) = cached
+                && !refresh
+            {
+                caps
             } else {
-                let queried = query_capacity(dev.as_ref());
+                let queried = query_capacity(dev.as_ref(), cached.unwrap_or_default());
                 self.caps_cache.insert(gpu.uuid.clone(), queried);
                 queried
             };
@@ -240,24 +254,33 @@ impl NvmlReader {
             }
 
             let shares = read_utilization_shares(dev.as_ref(), &gpu.uuid, &mut self.last_util_ts);
-            let mut gpu_procs = collect_device_processes(dev.as_ref(), &gpu.uuid, None, &shares);
-            enrich_mig(dev.as_ref(), gpu, &shares, &mut gpu_procs);
+            let parent = collect_device_processes(dev.as_ref(), &gpu.uuid, &shares);
+            gpu.nvml_visible = parent.is_some();
+            let mut gpu_procs = parent.unwrap_or_default();
+            let slice_listed = enrich_mig(dev.as_ref(), gpu, &shares, &mut gpu_procs);
+            any_listed |= gpu.nvml_visible || slice_listed;
             processes.extend(gpu_procs);
         }
 
         for gpu in gpus.iter_mut() {
-            if !gpu.nvml_visible {
+            if !visible_by_uuid.contains_key(&gpu.uuid) {
                 gpu.caps = model_caps.get(&gpu.name).copied().unwrap_or_default();
             }
         }
 
-        ProcessList::Listed(processes)
+        if any_listed {
+            ProcessList::Listed(processes)
+        } else {
+            ProcessList::Unavailable
+        }
     }
 
     fn from_backend(backend: Option<Box<dyn Backend>>) -> Self {
         Self {
             backend,
             caps_cache: HashMap::new(),
+            caps_polls_left: 0,
+            caps_refreshed: Instant::now(),
             last_util_ts: HashMap::new(),
         }
     }
@@ -270,9 +293,16 @@ fn mark_all_unavailable(gpus: &mut [GpuSample]) {
     }
 }
 
-fn query_capacity(dev: &dyn DeviceOps) -> Capacity {
-    let (nvlink_active_links, nvlink_link_speed_mbps) = query_nvlink_capacity(dev);
-    let mem_bus_width_bits = dev.memory_bus_width().ok().filter(|&w| w > 0);
+fn query_capacity(dev: &dyn DeviceOps, cached: Capacity) -> Capacity {
+    let nvlink_active_links = query_active_links(dev);
+    let nvlink_link_speed_mbps = nvlink_active_links.and_then(|_| {
+        cached
+            .nvlink_link_speed_mbps
+            .or_else(|| query_nvlink_speed_mbps(dev))
+    });
+    let mem_bus_width_bits = cached
+        .mem_bus_width_bits
+        .or_else(|| dev.memory_bus_width().ok().filter(|&w| w > 0));
     Capacity {
         nvlink_active_links,
         nvlink_link_speed_mbps,
@@ -280,7 +310,7 @@ fn query_capacity(dev: &dyn DeviceOps) -> Capacity {
     }
 }
 
-fn query_nvlink_capacity(dev: &dyn DeviceOps) -> (Option<u32>, Option<u32>) {
+fn query_active_links(dev: &dyn DeviceOps) -> Option<u32> {
     let mut active = 0_u32;
     for link in 0..MAX_NVLINK_LINKS {
         match dev.nvlink_is_active(link) {
@@ -288,16 +318,12 @@ fn query_nvlink_capacity(dev: &dyn DeviceOps) -> (Option<u32>, Option<u32>) {
             Err(NvmlError::NotSupported | NvmlError::FunctionNotFound | NvmlError::InvalidArg)
                 if link == 0 =>
             {
-                return (None, None);
+                return None;
             }
             Ok(false) | Err(_) => {}
         }
     }
-    if active == 0 {
-        (None, None)
-    } else {
-        (Some(active), query_nvlink_speed_mbps(dev))
-    }
+    (active > 0).then_some(active)
 }
 
 fn query_nvlink_speed_mbps(dev: &dyn DeviceOps) -> Option<u32> {
@@ -373,93 +399,147 @@ fn sm_util_to_share(sm_util: u32) -> Option<f32> {
 fn collect_device_processes(
     dev: &dyn DeviceOps,
     gpu_uuid: &str,
-    gpu_instance: Option<u32>,
     shares: &HashMap<u32, f32>,
-) -> Vec<GpuProcess> {
-    let Ok(procs) = dev.running_compute_processes() else {
-        return Vec::new();
-    };
-    procs
-        .into_iter()
-        .map(|proc_info| GpuProcess {
-            pid: proc_info.pid,
-            gpu_uuid: gpu_uuid.to_owned(),
-            gpu_instance: gpu_instance.or(proc_info.gpu_instance_id),
-            used_bytes: match proc_info.used_gpu_memory {
-                UsedGpuMemory::Used(bytes) => Some(bytes),
-                UsedGpuMemory::Unavailable => None,
-            },
-            share: shares.get(&proc_info.pid).copied(),
-        })
-        .collect()
+) -> Option<Vec<GpuProcess>> {
+    let procs = dev.running_compute_processes().ok()?;
+    Some(
+        procs
+            .into_iter()
+            .map(|proc_info| GpuProcess {
+                pid: proc_info.pid,
+                gpu_uuid: gpu_uuid.to_owned(),
+                gpu_instance: proc_info.gpu_instance_id,
+                used_bytes: match proc_info.used_gpu_memory {
+                    UsedGpuMemory::Used(bytes) => Some(bytes),
+                    UsedGpuMemory::Unavailable => None,
+                },
+                share: shares.get(&proc_info.pid).copied(),
+            })
+            .collect(),
+    )
 }
 
+/// Returns whether any slice provided a process list, including an empty one.
 fn enrich_mig(
     dev: &dyn DeviceOps,
     gpu: &mut GpuSample,
     shares: &HashMap<u32, f32>,
     gpu_procs: &mut Vec<GpuProcess>,
-) {
+) -> bool {
     let count = dev.mig_device_count().unwrap_or(0);
-    if !gpu.mig_enabled && count == 0 {
-        return;
+    if count == 0 {
+        return false;
     }
 
-    let mut inserted = false;
+    let mut slots = Vec::new();
+    let mut complete = true;
+    let mut listed = false;
     for index in 0..count {
         let mig_dev = match dev.mig_device_by_index(index) {
             Ok(mig_dev) => mig_dev,
             Err(NvmlError::NotSupported | NvmlError::FunctionNotFound) if !gpu.mig_enabled => {
                 break;
             }
-            Err(_) => continue,
+            Err(NvmlError::NotFound) => continue,
+            Err(_) => {
+                complete = false;
+                continue;
+            }
         };
 
         gpu.mig_enabled = true;
-        let gi_id = mig_dev.gpu_instance_id().unwrap_or(index);
-        let profile = mig_dev
-            .name()
-            .ok()
-            .map(|n| extract_mig_profile(&n))
-            .unwrap_or_default();
-        let mem = mig_dev.memory_info().ok();
+        let rows = collect_device_processes(mig_dev.as_ref(), &gpu.uuid, shares);
+        listed |= rows.is_some();
+        complete &= rows.is_some();
+        let rows = rows.unwrap_or_default();
+        let id = mig_dev
+            .gpu_instance_id()
+            .or_else(|| rows.iter().find_map(|p| p.gpu_instance));
+        slots.push((id, index, mig_dev, rows));
+    }
 
-        if let Some(existing) = gpu.migs.iter_mut().find(|m| m.gpu_instance == gi_id) {
-            if !profile.is_empty() {
-                existing.profile = profile;
-            }
-            if let Some(mem) = &mem {
-                existing.fb_total_bytes = Reading::Value(mem.total);
-                existing.fb_used_bytes = Reading::Value(mem.used);
-            }
+    // Resolve real IDs first so an unidentified slot cannot hide another instance.
+    slots.sort_by_key(|(id, ..)| id.is_none());
+    for (id, index, mig_dev, rows) in &mut slots {
+        *id = id.or_else(|| infer_mig_id(*index, &gpu.migs, gpu_procs, rows));
+        if let Some(gi_id) = *id {
+            update_mig_sample(mig_dev.as_ref(), gpu, gi_id);
         } else {
-            gpu.migs.push(MigSample {
-                gpu_instance: gi_id,
-                profile,
-                fb_total_bytes: mem
-                    .as_ref()
-                    .map_or(Reading::Blank, |m| Reading::Value(m.total)),
-                fb_used_bytes: mem
-                    .as_ref()
-                    .map_or(Reading::Blank, |m| Reading::Value(m.used)),
-                prof: Profiling::default(),
-            });
-            inserted = true;
+            complete = false;
         }
+    }
+    gpu.migs.sort_by_key(|m| m.gpu_instance);
+    gpu.nvml_visible |= listed
+        && complete
+        && gpu
+            .migs
+            .iter()
+            .all(|m| slots.iter().any(|(id, ..)| *id == Some(m.gpu_instance)));
 
-        let slice_procs =
-            collect_device_processes(mig_dev.as_ref(), &gpu.uuid, Some(gi_id), shares);
-        for proc_entry in slice_procs {
-            gpu_procs.retain(|gp| {
-                !(gp.pid == proc_entry.pid
-                    && (gp.gpu_instance.is_none() || gp.gpu_instance == Some(gi_id)))
-            });
-            gpu_procs.push(proc_entry);
+    for (id, _, _, rows) in slots {
+        for mut row in rows {
+            row.gpu_instance = id.or(row.gpu_instance);
+            if let Some(existing) = gpu_procs.iter_mut().find(|p| {
+                p.pid == row.pid && (p.gpu_instance.is_none() || p.gpu_instance == row.gpu_instance)
+            }) {
+                existing.gpu_instance = row.gpu_instance;
+                existing.used_bytes = row.used_bytes.or(existing.used_bytes);
+            } else if row.gpu_instance.is_some() || !gpu_procs.iter().any(|p| p.pid == row.pid) {
+                gpu_procs.push(row);
+            }
         }
     }
 
-    if inserted {
-        gpu.migs.sort_by_key(|m| m.gpu_instance);
+    listed
+}
+
+fn infer_mig_id(
+    index: u32,
+    migs: &[MigSample],
+    parent: &[GpuProcess],
+    slice: &[GpuProcess],
+) -> Option<u32> {
+    let mut matches = parent
+        .iter()
+        .filter(|p| slice.iter().any(|s| s.pid == p.pid))
+        .filter_map(|p| p.gpu_instance);
+    if let Some(id) = matches.next() {
+        return matches.all(|other| other == id).then_some(id);
+    }
+    // Use a slot number only if it cannot alias a known instance.
+    let reserved = migs.iter().any(|m| m.gpu_instance == index)
+        || parent.iter().any(|p| p.gpu_instance == Some(index));
+    (!reserved).then_some(index)
+}
+
+fn update_mig_sample(mig_dev: &dyn DeviceOps, gpu: &mut GpuSample, gi_id: u32) {
+    let profile = mig_dev
+        .name()
+        .ok()
+        .map(|n| extract_mig_profile(&n))
+        .unwrap_or_default();
+    let mem = mig_dev.memory_info().ok();
+
+    if let Some(existing) = gpu.migs.iter_mut().find(|m| m.gpu_instance == gi_id) {
+        if !profile.is_empty() {
+            existing.profile = profile;
+        }
+        if let Some(mem) = &mem {
+            existing.fb_total_bytes = Reading::Value(mem.total);
+            existing.fb_used_bytes = Reading::Value(mem.used);
+        }
+    } else {
+        gpu.migs.push(MigSample {
+            gpu_instance: gi_id,
+            profile,
+            fb_total_bytes: mem
+                .as_ref()
+                .map_or(Reading::Blank, |m| Reading::Value(m.total)),
+            fb_used_bytes: mem
+                .as_ref()
+                .map_or(Reading::Blank, |m| Reading::Value(m.used)),
+            prof: Profiling::default(),
+        });
     }
 }
 
@@ -1583,39 +1663,239 @@ mod tests {
     }
 
     #[test]
-    fn parent_process_gpu_instance_id_is_preserved_and_deduped_against_mig_slice() {
-        let mut mig_gpu = FakeGpu::h100("GPU-MIG-GI");
-        mig_gpu.processes = Ok(vec![ProcessInfo {
-            pid: 777,
-            used_gpu_memory: UsedGpuMemory::Used(10 * GIB),
-            gpu_instance_id: Some(3),
-            compute_instance_id: Some(0),
-        }]);
-        mig_gpu.mig_slots = vec![Ok(FakeMigSlot::Custom(FakeMig {
-            gpu_instance: Some(3),
+    fn failed_process_queries_are_unavailable_and_preserve_capacity() {
+        let mut dev = FakeGpu::h100("GPU-A");
+        dev.processes = Err(());
+        let mut reader = reader_with(FakeBackend::new(vec![dev]));
+        let mut gpus = [dcgm_gpu(0, "GPU-A", "NVIDIA H100")];
+        assert_eq!(reader.enrich(&mut gpus), ProcessList::Unavailable);
+        assert!(!gpus[0].nvml_visible);
+        assert_eq!(gpus[0].caps.nvlink_active_links, Some(18));
+
+        reader.backend = Some(Box::new(FakeBackend::new(vec![FakeGpu::h100("GPU-A")])));
+        assert_eq!(reader.enrich(&mut gpus), ProcessList::Listed(Vec::new()));
+        assert!(gpus[0].nvml_visible);
+    }
+
+    #[test]
+    fn partial_process_queries_keep_good_rows_and_device_specific_capacity() {
+        let mut good = FakeGpu::h100("GPU-A");
+        good.processes = Ok(vec![proc_info(123, UsedGpuMemory::Used(GIB))]);
+        let mut failed = FakeGpu::h100("GPU-B");
+        failed.processes = Err(());
+        failed.links = LinkBehavior::ActiveCount(11);
+        let mut reader = reader_with(FakeBackend::new(vec![good, failed]));
+        let mut gpus = [
+            dcgm_gpu(0, "GPU-A", "NVIDIA H100"),
+            dcgm_gpu(1, "GPU-B", "NVIDIA H100"),
+        ];
+        let ProcessList::Listed(rows) = reader.enrich(&mut gpus) else {
+            panic!("successful queries must be retained");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].pid, 123);
+        assert!(gpus[0].nvml_visible);
+        assert!(!gpus[1].nvml_visible);
+        assert_eq!(gpus[1].caps.nvlink_active_links, Some(11));
+
+        let mut hidden = [dcgm_gpu(2, "GPU-C", "NVIDIA H100")];
+        assert_eq!(reader.enrich(&mut hidden), ProcessList::Unavailable);
+        assert!(!hidden[0].nvml_visible);
+    }
+
+    fn mig_slot(gi: Option<u32>, processes: Result<Vec<ProcessInfo>, ()>) -> FakeMigSlot {
+        FakeMigSlot::Custom(FakeMig {
+            gpu_instance: gi,
             name: Ok("NVIDIA H100 80GB HBM3 MIG 2g.20gb".to_owned()),
             memory: Some((20 * GIB, 10 * GIB)),
-            processes: Ok(vec![ProcessInfo {
-                pid: 777,
-                used_gpu_memory: UsedGpuMemory::Used(10 * GIB),
-                gpu_instance_id: Some(3),
-                compute_instance_id: Some(0),
-            }]),
-        }))];
+            processes,
+        })
+    }
 
-        let mut reader = reader_with(FakeBackend::new(vec![mig_gpu]));
-        let mut gpus = vec![dcgm_gpu(0, "GPU-MIG-GI", "NVIDIA H100 80GB HBM3")];
-        let procs = reader.enrich(&mut gpus);
+    #[test]
+    fn mig_process_queries_can_recover_missing_parent_data() {
+        for (second, visible) in [(Ok(Vec::new()), true), (Err(()), false)] {
+            let mut dev = FakeGpu::h100("GPU-MIG");
+            dev.processes = Err(());
+            dev.mig_slots = vec![
+                Ok(mig_slot(
+                    Some(3),
+                    Ok(vec![proc_info(123, UsedGpuMemory::Used(GIB))]),
+                )),
+                Err(MigSlotErr::NotFound),
+                Ok(mig_slot(Some(5), second)),
+            ];
+            let mut reader = reader_with(FakeBackend::new(vec![dev]));
+            let mut gpus = [dcgm_gpu(0, "GPU-MIG", "NVIDIA H100")];
+            let ProcessList::Listed(rows) = reader.enrich(&mut gpus) else {
+                panic!("successful slices must be retained");
+            };
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].gpu_instance, Some(3));
+            assert_eq!(gpus[0].nvml_visible, visible);
+        }
+    }
 
+    #[test]
+    fn mig_process_identity_survives_missing_handles_and_missing_slice_metadata() {
+        for (parent, handle, slice) in [
+            (Some(3), Some(3), Some(3)),
+            (Some(3), None, Some(3)),
+            (Some(3), None, None),
+            (None, None, Some(3)),
+        ] {
+            let mut dev = FakeGpu::h100("GPU-MIG");
+            dev.processes = Ok(vec![ProcessInfo {
+                gpu_instance_id: parent,
+                ..proc_info(777, UsedGpuMemory::Used(10 * GIB))
+            }]);
+            dev.mig_slots = vec![Ok(mig_slot(
+                handle,
+                Ok(vec![ProcessInfo {
+                    gpu_instance_id: slice,
+                    ..proc_info(777, UsedGpuMemory::Unavailable)
+                }]),
+            ))];
+            let mut reader = reader_with(FakeBackend::new(vec![dev]));
+            let mut gpus = [dcgm_gpu(0, "GPU-MIG", "NVIDIA H100")];
+            assert_eq!(
+                reader.enrich(&mut gpus),
+                ProcessList::Listed(vec![GpuProcess {
+                    pid: 777,
+                    gpu_uuid: "GPU-MIG".to_owned(),
+                    gpu_instance: Some(3),
+                    used_bytes: Some(10 * GIB),
+                    share: None,
+                }])
+            );
+            assert_eq!(gpus[0].migs.len(), 1);
+            assert_eq!(gpus[0].migs[0].gpu_instance, 3);
+        }
+    }
+
+    #[test]
+    fn parent_process_retains_its_instance_without_slice_enumeration() {
+        let mut dev = FakeGpu::h100("GPU-MIG");
+        dev.processes = Ok(vec![ProcessInfo {
+            gpu_instance_id: Some(3),
+            ..proc_info(777, UsedGpuMemory::Used(10 * GIB))
+        }]);
+        let mut reader = reader_with(FakeBackend::new(vec![dev]));
+        let mut gpus = [dcgm_gpu(0, "GPU-MIG", "NVIDIA H100")];
+        let ProcessList::Listed(rows) = reader.enrich(&mut gpus) else {
+            panic!("expected parent process");
+        };
+        assert_eq!(rows[0].gpu_instance, Some(3));
+    }
+
+    #[test]
+    fn ambiguous_slice_does_not_duplicate_a_pid_known_on_multiple_instances() {
+        let mut dev = FakeGpu::h100("GPU-MIG");
+        dev.processes = Ok([3, 5]
+            .map(|id| ProcessInfo {
+                gpu_instance_id: Some(id),
+                ..proc_info(777, UsedGpuMemory::Used(GIB))
+            })
+            .into());
+        dev.mig_slots = vec![Ok(mig_slot(
+            None,
+            Ok(vec![proc_info(777, UsedGpuMemory::Used(GIB))]),
+        ))];
+        let mut reader = reader_with(FakeBackend::new(vec![dev]));
+        let mut gpus = [dcgm_gpu(0, "GPU-MIG", "NVIDIA H100")];
+        let ProcessList::Listed(rows) = reader.enrich(&mut gpus) else {
+            panic!("expected parent processes");
+        };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].gpu_instance, Some(3));
+        assert_eq!(rows[1].gpu_instance, Some(5));
+        assert!(gpus[0].migs.is_empty());
+    }
+
+    #[test]
+    fn unknown_slot_does_not_claim_another_slices_instance() {
+        let mut dev = FakeGpu::h100("GPU-MIG");
+        dev.mig_slots = vec![
+            Ok(mig_slot(
+                None,
+                Ok(vec![proc_info(123, UsedGpuMemory::Used(GIB))]),
+            )),
+            Ok(mig_slot(
+                Some(0),
+                Ok(vec![proc_info(456, UsedGpuMemory::Used(GIB))]),
+            )),
+        ];
+        let mut reader = reader_with(FakeBackend::new(vec![dev]));
+        let mut gpus = [dcgm_gpu(0, "GPU-MIG", "NVIDIA H100")];
+        let ProcessList::Listed(rows) = reader.enrich(&mut gpus) else {
+            panic!("expected both processes");
+        };
+        assert_eq!(rows.len(), 2);
         assert_eq!(
-            procs,
-            ProcessList::Listed(vec![GpuProcess {
-                pid: 777,
-                gpu_uuid: "GPU-MIG-GI".to_owned(),
-                gpu_instance: Some(3),
-                used_bytes: Some(10 * GIB),
-                share: None,
-            }])
+            rows.iter().find(|p| p.pid == 123).unwrap().gpu_instance,
+            None
         );
+        assert_eq!(
+            rows.iter().find(|p| p.pid == 456).unwrap().gpu_instance,
+            Some(0)
+        );
+        assert_eq!(gpus[0].migs.len(), 1);
+    }
+
+    #[test]
+    fn different_slots_for_one_pid_remain_distinct_when_no_ids_are_known() {
+        let mut dev = FakeGpu::h100("GPU-MIG");
+        dev.mig_slots = (0..2)
+            .map(|_| {
+                Ok(mig_slot(
+                    None,
+                    Ok(vec![proc_info(123, UsedGpuMemory::Used(GIB))]),
+                ))
+            })
+            .collect();
+        let mut reader = reader_with(FakeBackend::new(vec![dev]));
+        let mut gpus = [dcgm_gpu(0, "GPU-MIG", "NVIDIA H100")];
+        let ProcessList::Listed(rows) = reader.enrich(&mut gpus) else {
+            panic!("expected both processes");
+        };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].gpu_instance, Some(0));
+        assert_eq!(rows[1].gpu_instance, Some(1));
+    }
+
+    #[test]
+    fn retries_missing_capacity_and_refreshes_active_links() {
+        let mut gpu = FakeGpu::h100("GPU-CACHE");
+        gpu.bus_width = None;
+        gpu.speed_field = SpeedField::OuterErr;
+        let mut reader = reader_with(FakeBackend::new(vec![gpu]));
+        let mut gpus = [dcgm_gpu(0, "GPU-CACHE", "NVIDIA H100")];
+        let _ = reader.enrich(&mut gpus);
+        assert_eq!(gpus[0].caps.mem_bus_width_bits, None);
+        assert_eq!(gpus[0].caps.nvlink_link_speed_mbps, None);
+
+        let mut recovered = FakeGpu::h100("GPU-CACHE");
+        recovered.links = LinkBehavior::ActiveCount(12);
+        let shared = std::sync::Arc::new(recovered);
+        reader.backend = Some(Box::new(SharedGpuBackend(shared.clone())));
+        for _ in 0..9 {
+            let _ = reader.enrich(&mut gpus);
+        }
+        assert_eq!(gpus[0].caps.nvlink_active_links, Some(18));
+        for _ in 9..120 {
+            let _ = reader.enrich(&mut gpus);
+        }
+        assert_eq!(gpus[0].caps.mem_bus_width_bits, Some(5120));
+        assert_eq!(gpus[0].caps.nvlink_active_links, Some(12));
+        assert_eq!(gpus[0].caps.nvlink_link_speed_mbps, Some(26_562));
+        assert_eq!(shared.cap_queries.load(Ordering::Relaxed), 1);
+
+        let mut down = FakeGpu::h100("GPU-CACHE");
+        down.links = LinkBehavior::ActiveCount(0);
+        reader.backend = Some(Box::new(FakeBackend::new(vec![down])));
+        reader.caps_refreshed -= Duration::from_secs(10);
+        let _ = reader.enrich(&mut gpus);
+        assert_eq!(gpus[0].caps.nvlink_active_links, None);
+        assert_eq!(gpus[0].caps.nvlink_link_speed_mbps, None);
     }
 }

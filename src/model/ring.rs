@@ -4,19 +4,19 @@
 
 //! Fixed-capacity ring buffer and statistical helpers for metric history.
 
+use std::collections::VecDeque;
 use std::iter::Chain;
 use std::slice::Iter;
 
-/// Default history window length: 600 samples (10 minutes at 1 Hz).
-pub const HISTORY_LEN: usize = 600;
+/// Maximum observations in ten minutes at the fastest supported interval (100 ms).
+pub const HISTORY_LEN: usize = 6_000;
 
 /// Fixed-capacity ring buffer that overwrites its oldest element once full
 /// without reallocating.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ring<T> {
-    buf: Vec<T>,
+    buf: VecDeque<T>,
     capacity: usize,
-    head: usize,
 }
 
 impl<T> Default for Ring<T> {
@@ -38,16 +38,18 @@ impl<T> Ring<T> {
     /// Creates an empty ring buffer with the default capacity ([`HISTORY_LEN`]).
     #[must_use]
     pub fn new() -> Self {
-        Self::with_capacity(HISTORY_LEN)
+        Self {
+            buf: VecDeque::new(),
+            capacity: HISTORY_LEN,
+        }
     }
 
     /// Creates an empty ring buffer pre-allocated for `capacity` items.
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            buf: Vec::with_capacity(capacity),
+            buf: VecDeque::with_capacity(capacity),
             capacity,
-            head: 0,
         }
     }
 
@@ -74,55 +76,45 @@ impl<T> Ring<T> {
         if self.capacity == 0 {
             return;
         }
-        if self.buf.len() < self.capacity {
-            self.buf.push(value);
-        } else {
-            self.buf[self.head] = value;
-            self.head = (self.head + 1) % self.capacity;
+        if self.buf.len() == self.capacity {
+            self.buf.pop_front();
+        }
+        self.buf.push_back(value);
+    }
+
+    pub(super) fn keep_last(&mut self, len: usize) {
+        if self.len() > len {
+            self.buf.drain(..self.len() - len);
         }
     }
 
     /// Removes all items while retaining the allocated buffer.
     pub fn clear(&mut self) {
         self.buf.clear();
-        self.head = 0;
     }
 
     /// Returns the element at `index` in chronological order (`0` is oldest).
     #[must_use]
     pub fn get(&self, index: usize) -> Option<&T> {
-        let len = self.buf.len();
-        if index >= len {
-            return None;
-        }
-        let phys = (self.head + index) % len;
-        self.buf.get(phys)
+        self.buf.get(index)
     }
 
     /// Returns the oldest element in the ring.
     #[must_use]
     pub fn oldest(&self) -> Option<&T> {
-        self.get(0)
+        self.buf.front()
     }
 
     /// Returns the most recently pushed element in the ring.
     #[must_use]
     pub fn latest(&self) -> Option<&T> {
-        self.buf
-            .len()
-            .checked_sub(1)
-            .and_then(|last| self.get(last))
+        self.buf.back()
     }
 
     /// Returns the ring contents as two contiguous slices in chronological order.
     #[must_use]
     pub fn as_slices(&self) -> (&[T], &[T]) {
-        if self.buf.is_empty() {
-            (&[], &[])
-        } else {
-            let (right, left) = self.buf.split_at(self.head);
-            (left, right)
-        }
+        self.buf.as_slices()
     }
 
     /// Returns up to the last `n` elements as two contiguous slices in chronological order.
@@ -210,7 +202,6 @@ mod tests {
     #[test]
     fn push_wraps_without_reallocation_and_preserves_order() {
         let mut ring = Ring::with_capacity(4);
-        let ptr_before = ring.buf.as_ptr();
         let cap_before = ring.buf.capacity();
         assert_eq!(cap_before, 4);
 
@@ -223,9 +214,11 @@ mod tests {
         assert_eq!(ring.latest(), Some(&3));
         assert_eq!(ring.iter().copied().collect::<Vec<_>>(), vec![1, 2, 3]);
 
+        let ptr_before = ring.as_slices().0.as_ptr();
         for i in 4..=10 {
             ring.push(i);
-            assert_eq!(ring.buf.as_ptr(), ptr_before);
+            let (a, b) = ring.as_slices();
+            assert!(a.as_ptr() == ptr_before || b.as_ptr() == ptr_before);
             assert_eq!(ring.buf.capacity(), cap_before);
         }
 
@@ -262,6 +255,9 @@ mod tests {
             vec![7, 8, 9, 10]
         );
 
+        ring.keep_last(3);
+        ring.push(11);
+        assert_eq!(ring.iter().copied().collect::<Vec<_>>(), [8, 9, 10, 11]);
         ring.clear();
         assert!(ring.is_empty());
         assert_eq!(ring.buf.capacity(), cap_before);

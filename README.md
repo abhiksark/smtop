@@ -104,12 +104,6 @@ cargo install --locked smtop
 cargo binstall smtop
 ```
 
-To try the 0.2.0 release candidate, specify the exact version.
-
-```sh
-cargo install --locked smtop --version '=0.2.0-rc.1'
-```
-
 ### From Git
 
 Build and install the latest `main` (or a release tag) directly from GitHub:
@@ -120,7 +114,7 @@ cargo install --locked --git https://github.com/abhiksark/smtop
 
 ### Prebuilt binary (GitHub Releases)
 
-Each release on [GitHub Releases](https://github.com/abhiksark/smtop/releases) provides an archive named `smtop-<tag>-x86_64-unknown-linux-gnu.tar.gz`, where `<tag>` is the release tag, for example `v0.1.0`.
+Each release on [GitHub Releases](https://github.com/abhiksark/smtop/releases) provides an archive named `smtop-<tag>-x86_64-unknown-linux-gnu.tar.gz`, where `<tag>` is the release tag, for example `v0.2.0`.
 
 1. Download the archive and its `.sha256` file from the latest release.
 2. Verify the archive: `sha256sum -c smtop-<tag>-x86_64-unknown-linux-gnu.tar.gz.sha256`

@@ -10,6 +10,12 @@ The format is based on [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-16
+
+### Changed
+
+- Promote `0.2.0-rc.1` to the stable `0.2.0` release on GitHub Releases and crates.io, with the three yanked `serde` `1.0.229` lockfile pins updated to `1.0.230`.
+
 ## [0.2.0-rc.1] - 2026-12-12
 
 ### Added
@@ -90,7 +96,8 @@ The format is based on [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.
 - The repository foundation: build tooling, continuous integration, license, contribution and security documents.
 - `smtop doctor`, which prints a node report to attach to bug reports.
 
-[Unreleased]: https://github.com/abhiksark/smtop/compare/v0.2.0-rc.1...HEAD
+[Unreleased]: https://github.com/abhiksark/smtop/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/abhiksark/smtop/compare/v0.2.0-rc.1...v0.2.0
 [0.2.0-rc.1]: https://github.com/abhiksark/smtop/compare/v0.1.0...v0.2.0-rc.1
 [0.1.0]: https://github.com/abhiksark/smtop/compare/v0.1.0-alpha.4...v0.1.0
 [0.1.0-alpha.4]: https://github.com/abhiksark/smtop/compare/v0.1.0-alpha.3...v0.1.0-alpha.4

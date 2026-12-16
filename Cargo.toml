@@ -54,7 +54,7 @@ libloading = "0.8.9"
 nix = { version = "0.32.0", features = ["user"] }
 nvml-wrapper = "0.13.0"
 ratatui = "0.30.2"
-signal-hook = "0.3.18"
+signal-hook = "0.4.6"
 thiserror = "2.0.21"
 unicode-width = "0.2.3"
 

@@ -12,7 +12,8 @@ pub mod scroll;
 pub use columns::{
     ColumnDef, FittedColumn, LinksCellMode, LinksCol, MemoryCellMode, OverviewCol, ProcCol,
     fit_columns, links_cell_mode, links_columns, memory_cell_mode, metric_bar_width,
-    overview_columns, pick_header, processes_columns,
+    overview_columns, overview_columns_with_media, pick_header, processes_columns,
+    processes_columns_with_media,
 };
 pub use heights::{
     DetailHeights, DetailInfoMode, LinksHeights, OverviewHeights, ProcessesHeights,

@@ -93,6 +93,7 @@ fuzz_target!(|data: &[u8]| {
         paused,
         clock,
         selected_alert: usize::from(b7),
+        show_media: b0 & 16 != 0,
     };
 
     let frame = render_screen(model, &state, width, height);

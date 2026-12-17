@@ -58,6 +58,7 @@ where
     F: FnOnce(Duration) -> Result<Box<dyn Source>, SourceError>,
 {
     let mut app = App::new(cli.colors, depth);
+    app.state_mut().show_media = cli.media;
     if let Some(scenario) = cli.demo {
         let gpus = cli.gpus.unwrap_or(DEFAULT_DEMO_GPUS);
         let mut demo = DemoSource::new(DemoConfig {
@@ -122,6 +123,7 @@ mod tests {
         assert_eq!(train_app.live_model().tick_count(), DEMO_WARMUP_TICKS);
         assert_eq!(train_app.live_model().gpus().len(), 8);
         assert_eq!(train_app.state().selected_gpu, 0);
+        assert!(!train_app.state().show_media);
         assert!(!train_app.live_model().alerts().is_empty());
         let tl_train = train_app.live_model().timeline(0, 120);
         assert!(matches!(
@@ -134,13 +136,14 @@ mod tests {
         assert_eq!(next.taken_at, last + Duration::from_secs(1));
 
         let infer_cli = Cli::try_parse_from([
-            "smtop", "--demo", "infer", "--gpus", "8", "--mig", "--colors", "state",
+            "smtop", "--demo", "infer", "--gpus", "8", "--mig", "--colors", "state", "--media",
         ])
         .unwrap();
         let (infer_app, _) = prepare_session(&infer_cli).expect("demo infer should initialize");
         assert_eq!(infer_app.live_model().tick_count(), DEMO_WARMUP_TICKS);
         assert_eq!(infer_app.live_model().gpus().len(), 8);
         assert_eq!(infer_app.state().scheme, ColorScheme::State);
+        assert!(infer_app.state().show_media);
         // After 320 ticks (>= 300s), idle replica alert is active on frame 1.
         assert!(
             infer_app

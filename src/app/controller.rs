@@ -183,6 +183,7 @@ impl App {
                 self.state.cycle_metric(has_nvlink);
             }
             KeyCode::Char(' ') => self.toggle_pause(),
+            KeyCode::Char('e') => self.state.toggle_media(),
             KeyCode::Char('c') => self.state.cycle_scheme(),
             KeyCode::Char('p') => {
                 self.requested_profiling = !self.profiling_enabled();
@@ -853,5 +854,21 @@ mod tests {
         ));
         assert_eq!(app.state().view, ViewId::Detail);
         assert_eq!(app.state().selected_gpu, 7);
+    }
+
+    #[test]
+    fn media_hotkey_toggles_encoder_decoder_visibility() {
+        let mut app = App::default();
+        assert!(!app.state().show_media);
+        assert_eq!(
+            app.handle_key(key_press(KeyCode::Char('e'))),
+            AppAction::Continue
+        );
+        assert!(app.state().show_media);
+        assert_eq!(
+            app.handle_key(key_press(KeyCode::Char('e'))),
+            AppAction::Continue
+        );
+        assert!(!app.state().show_media);
     }
 }

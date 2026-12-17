@@ -164,6 +164,10 @@ pub struct GpuSample {
     pub power_limit_w: Reading<f32>,
     /// GPU utilization as a fraction (`DCGM` field 203).
     pub gpu_util: Reading<f32>,
+    /// Video encoder (`NVENC`) utilization as a fraction (`DCGM` field 206).
+    pub enc_util: Reading<f32>,
+    /// Video decoder (`NVDEC`) utilization as a fraction (`DCGM` field 207).
+    pub dec_util: Reading<f32>,
     /// Total framebuffer memory in bytes.
     pub fb_total_bytes: Reading<u64>,
     /// Used framebuffer memory in bytes.
@@ -283,6 +287,10 @@ pub struct GpuProcess {
     pub used_bytes: Option<u64>,
     /// The driver's per-process share of the GPU, as a fraction.
     pub share: Option<f32>,
+    /// The driver's per-process video encoder (`NVENC`) utilization share, as a fraction.
+    pub enc_share: Option<f32>,
+    /// The driver's per-process video decoder (`NVDEC`) utilization share, as a fraction.
+    pub dec_share: Option<f32>,
 }
 
 /// Host CPU, memory, disk, network and topology.

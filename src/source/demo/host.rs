@@ -307,6 +307,8 @@ fn append_mig_processes(
                 gpu_instance: Some(inst),
                 used_bytes: mig.fb_used_bytes.value(),
                 share: Some(share),
+                enc_share: None,
+                dec_share: Some((share * 0.30).clamp(0.0, 0.45)),
             });
         }
     }
@@ -375,6 +377,8 @@ fn append_train_processes(
             gpu_instance: None,
             used_bytes: synth.sample.fb_used_bytes.value(),
             share: synth.sample.gpu_util.value(),
+            enc_share: None,
+            dec_share: synth.sample.dec_util.value(),
         });
 
         let worker_cpu = if stalled { 0.05 } else { 0.34 };
@@ -458,6 +462,8 @@ fn append_infer_processes(
                 gpu_instance: None,
                 used_bytes: single.sample.fb_used_bytes.value(),
                 share: single.sample.gpu_util.value(),
+                enc_share: None,
+                dec_share: single.sample.dec_util.value(),
             });
         } else {
             for (tp_rank, synth) in (0_u32..).zip(rep_slice.iter()) {
@@ -481,6 +487,8 @@ fn append_infer_processes(
                     gpu_instance: None,
                     used_bytes: synth.sample.fb_used_bytes.value(),
                     share: synth.sample.gpu_util.value(),
+                    enc_share: None,
+                    dec_share: synth.sample.dec_util.value(),
                 });
             }
         }

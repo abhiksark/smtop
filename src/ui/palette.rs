@@ -136,6 +136,8 @@ pub enum MetricHue {
     Clock,
     /// `PCIe` throughput.
     Pcie,
+    /// Video encoder/decoder (`NVENC`/`NVDEC`) utilization.
+    Media,
 }
 
 impl MetricHue {
@@ -151,6 +153,7 @@ impl MetricHue {
             Self::Nic => (0x7e, 0xe7, 0x87),
             Self::Clock => (0x79, 0xc0, 0xff),
             Self::Pcie => (0xe3, 0xb3, 0x41),
+            Self::Media => (0xf0, 0x88, 0x3e),
         }
     }
 }
@@ -505,6 +508,7 @@ mod tests {
             MetricHue::Nic,
             MetricHue::Clock,
             MetricHue::Pcie,
+            MetricHue::Media,
         ];
         for hue in all {
             assert!(matches!(

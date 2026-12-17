@@ -189,6 +189,7 @@ mod tests {
                 gpu_instance: None,
                 used_bytes: Some(1024),
                 share: Some(0.5),
+                ..GpuProcess::default()
             },
             GpuProcess {
                 pid: 4101,
@@ -196,6 +197,7 @@ mod tests {
                 gpu_instance: None,
                 used_bytes: None,
                 share: None,
+                ..GpuProcess::default()
             },
             GpuProcess {
                 pid: 4100,
@@ -203,6 +205,7 @@ mod tests {
                 gpu_instance: None,
                 used_bytes: Some(1024),
                 share: None,
+                ..GpuProcess::default()
             },
         ]);
         assert_eq!(extract_gpu_pids(&listed), vec![4100, 4101]);

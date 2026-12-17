@@ -35,6 +35,10 @@ pub struct Cli {
     /// How values map to colors.
     #[arg(long, value_enum, default_value_t = ColorScheme::Metric)]
     pub colors: ColorScheme,
+
+    /// Show optional video encoder/decoder (NVENC/NVDEC) utilization.
+    #[arg(long)]
+    pub media: bool,
 }
 
 /// Subcommands.
@@ -76,6 +80,7 @@ mod tests {
         assert_eq!(c.interval, 1.0);
         assert_eq!(c.demo, None);
         assert_eq!(c.colors, ColorScheme::Metric);
+        assert!(!c.media);
         assert!(c.command.is_none());
     }
     #[test]
@@ -129,11 +134,21 @@ mod tests {
         );
     }
     #[test]
+    fn media_flag() {
+        assert!(Cli::try_parse_from(["smtop", "--media"]).unwrap().media);
+        assert!(
+            Cli::try_parse_from(["smtop", "--demo", "--media"])
+                .unwrap()
+                .media
+        );
+    }
+    #[test]
     fn help_describes_live_options_without_placeholder_text() {
         let help = Cli::command().render_long_help().to_string();
         assert!(!help.contains("not built yet"));
         assert!(help.contains("--demo"));
         assert!(help.contains("--colors"));
+        assert!(help.contains("--media"));
         assert!(help.contains("doctor  Print a report about this node"));
     }
     #[test]

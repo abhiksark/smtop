@@ -14,19 +14,20 @@ use crate::snapshot::{
 use crate::source::SourceError;
 
 use super::fields::{
-    ALL_PROFILING_FIELDS, CORE_DEV_FIELDS, FI_DEV_CLOCKS_EVENT_REASONS, FI_DEV_ECC_DBE_VOL_TOTAL,
-    FI_DEV_ECC_SBE_VOL_TOTAL, FI_DEV_ENFORCED_POWER_LIMIT, FI_DEV_FB_TOTAL, FI_DEV_FB_USED,
-    FI_DEV_GPU_TEMP, FI_DEV_GPU_UTIL, FI_DEV_MAX_MEM_CLOCK, FI_DEV_MAX_SM_CLOCK,
-    FI_DEV_MEMORY_TEMP, FI_DEV_MIG_MODE, FI_DEV_NAME, FI_DEV_PCI_BUSID, FI_DEV_PCIE_LINK_GEN,
-    FI_DEV_PCIE_LINK_WIDTH, FI_DEV_PCIE_REPLAY_COUNTER, FI_DEV_POWER_USAGE, FI_DEV_RETIRED_PENDING,
-    FI_DEV_ROW_REMAP_FAILURE, FI_DEV_SM_CLOCK, FI_DEV_UNCORRECTABLE_REMAPPED_ROWS, FI_DEV_UUID,
-    FI_DEV_XID_ERRORS, FI_PROF_DRAM_ACTIVE, FI_PROF_GR_ENGINE_ACTIVE, FI_PROF_NVLINK_RX_BYTES,
-    FI_PROF_NVLINK_TX_BYTES, FI_PROF_PCIE_RX_BYTES, FI_PROF_PCIE_TX_BYTES,
-    FI_PROF_PIPE_FP16_ACTIVE, FI_PROF_PIPE_FP32_ACTIVE, FI_PROF_PIPE_FP64_ACTIVE,
-    FI_PROF_PIPE_INT_ACTIVE, FI_PROF_PIPE_TENSOR_ACTIVE, FI_PROF_PIPE_TENSOR_DFMA_ACTIVE,
-    FI_PROF_PIPE_TENSOR_HMMA_ACTIVE, FI_PROF_PIPE_TENSOR_IMMA_ACTIVE, FI_PROF_SM_ACTIVE,
-    FI_PROF_SM_OCCUPANCY, MIG_MEM_FIELDS, MIG_PROFILING_FIELDS, NVLINK_ERROR_FIELDS,
-    NVLINK_LINK_FIELDS, PRIMARY_PROFILING_FIELDS, select_supported_fields,
+    ALL_PROFILING_FIELDS, CORE_DEV_FIELDS, FI_DEV_CLOCKS_EVENT_REASONS, FI_DEV_DEC_UTIL,
+    FI_DEV_ECC_DBE_VOL_TOTAL, FI_DEV_ECC_SBE_VOL_TOTAL, FI_DEV_ENC_UTIL,
+    FI_DEV_ENFORCED_POWER_LIMIT, FI_DEV_FB_TOTAL, FI_DEV_FB_USED, FI_DEV_GPU_TEMP, FI_DEV_GPU_UTIL,
+    FI_DEV_MAX_MEM_CLOCK, FI_DEV_MAX_SM_CLOCK, FI_DEV_MEMORY_TEMP, FI_DEV_MIG_MODE, FI_DEV_NAME,
+    FI_DEV_PCI_BUSID, FI_DEV_PCIE_LINK_GEN, FI_DEV_PCIE_LINK_WIDTH, FI_DEV_PCIE_REPLAY_COUNTER,
+    FI_DEV_POWER_USAGE, FI_DEV_RETIRED_PENDING, FI_DEV_ROW_REMAP_FAILURE, FI_DEV_SM_CLOCK,
+    FI_DEV_UNCORRECTABLE_REMAPPED_ROWS, FI_DEV_UUID, FI_DEV_XID_ERRORS, FI_PROF_DRAM_ACTIVE,
+    FI_PROF_GR_ENGINE_ACTIVE, FI_PROF_NVLINK_RX_BYTES, FI_PROF_NVLINK_TX_BYTES,
+    FI_PROF_PCIE_RX_BYTES, FI_PROF_PCIE_TX_BYTES, FI_PROF_PIPE_FP16_ACTIVE,
+    FI_PROF_PIPE_FP32_ACTIVE, FI_PROF_PIPE_FP64_ACTIVE, FI_PROF_PIPE_INT_ACTIVE,
+    FI_PROF_PIPE_TENSOR_ACTIVE, FI_PROF_PIPE_TENSOR_DFMA_ACTIVE, FI_PROF_PIPE_TENSOR_HMMA_ACTIVE,
+    FI_PROF_PIPE_TENSOR_IMMA_ACTIVE, FI_PROF_SM_ACTIVE, FI_PROF_SM_OCCUPANCY, MIG_MEM_FIELDS,
+    MIG_PROFILING_FIELDS, NVLINK_ERROR_FIELDS, NVLINK_LINK_FIELDS, PRIMARY_PROFILING_FIELDS,
+    select_supported_fields,
 };
 use super::sys;
 use super::value::{FieldReading, Value};
@@ -760,6 +761,8 @@ fn build_gpu_sample(
         power_w: reading_f32_nonneg(get_gpu(FI_DEV_POWER_USAGE)),
         power_limit_w: reading_f32_nonneg(get_gpu(FI_DEV_ENFORCED_POWER_LIMIT)),
         gpu_util: reading_percent_fraction(get_gpu(FI_DEV_GPU_UTIL)),
+        enc_util: reading_percent_fraction(get_gpu(FI_DEV_ENC_UTIL)),
+        dec_util: reading_percent_fraction(get_gpu(FI_DEV_DEC_UTIL)),
         fb_total_bytes: reading_mib_to_bytes(get_gpu(FI_DEV_FB_TOTAL)),
         fb_used_bytes: reading_mib_to_bytes(get_gpu(FI_DEV_FB_USED)),
         health: Health {
@@ -1274,6 +1277,8 @@ mod tests {
             gpu_reading(0, FI_DEV_POWER_USAGE, Value::Float(245.5)),
             gpu_reading(0, FI_DEV_ENFORCED_POWER_LIMIT, Value::Float(300.0)),
             gpu_reading(0, FI_DEV_GPU_UTIL, Value::Int(85)),
+            gpu_reading(0, FI_DEV_ENC_UTIL, Value::Unsupported),
+            gpu_reading(0, FI_DEV_DEC_UTIL, Value::Int(42)),
             gpu_reading(0, FI_DEV_FB_TOTAL, Value::Int(49_140)),
             gpu_reading(0, FI_DEV_FB_USED, Value::Int(12_288)),
             gpu_reading(0, FI_DEV_XID_ERRORS, Value::Blank),
@@ -1447,6 +1452,8 @@ mod tests {
         assert_eq!(g.fb_total_bytes, Reading::Value(49_140 * (1_u64 << 20)));
         assert_eq!(g.fb_used_bytes, Reading::Value(12_288 * (1_u64 << 20)));
         assert_eq!(g.gpu_util, Reading::Value(0.85));
+        assert_eq!(g.enc_util, Reading::Unsupported);
+        assert_eq!(g.dec_util, Reading::Value(0.42));
         assert_eq!(g.clocks.sm_mhz, Reading::Value(1800));
         assert_eq!(g.clocks.sm_max_mhz, Reading::Value(2100));
         assert_eq!(g.clocks.mem_max_mhz, Reading::Value(8001));

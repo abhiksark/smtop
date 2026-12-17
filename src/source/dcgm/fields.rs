@@ -31,6 +31,8 @@ pub(crate) const FI_DEV_POWER_USAGE: u16 = fid(sys::DCGM_FI_DEV_POWER_USAGE);
 pub(crate) const FI_DEV_ENFORCED_POWER_LIMIT: u16 = fid(sys::DCGM_FI_DEV_ENFORCED_POWER_LIMIT);
 pub(crate) const FI_DEV_PCIE_REPLAY_COUNTER: u16 = fid(sys::DCGM_FI_DEV_PCIE_REPLAY_COUNTER);
 pub(crate) const FI_DEV_GPU_UTIL: u16 = fid(sys::DCGM_FI_DEV_GPU_UTIL);
+pub(crate) const FI_DEV_ENC_UTIL: u16 = fid(sys::DCGM_FI_DEV_ENC_UTIL);
+pub(crate) const FI_DEV_DEC_UTIL: u16 = fid(sys::DCGM_FI_DEV_DEC_UTIL);
 pub(crate) const FI_DEV_XID_ERRORS: u16 = fid(sys::DCGM_FI_DEV_XID_ERRORS);
 pub(crate) const FI_DEV_PCIE_LINK_GEN: u16 = fid(sys::DCGM_FI_DEV_PCIE_LINK_GEN);
 pub(crate) const FI_DEV_PCIE_LINK_WIDTH: u16 = fid(sys::DCGM_FI_DEV_PCIE_LINK_WIDTH);
@@ -75,8 +77,8 @@ pub(crate) struct LinkFieldIds {
     pub recovery: u16,
 }
 
-/// Non-profiling device fields watched on every physical `GPU` (24 fields).
-pub(crate) const CORE_DEV_FIELDS: [u16; 24] = [
+/// Non-profiling device fields watched on every physical `GPU` (26 fields).
+pub(crate) const CORE_DEV_FIELDS: [u16; 26] = [
     FI_DEV_NAME,
     FI_DEV_UUID,
     FI_DEV_PCI_BUSID,
@@ -91,6 +93,8 @@ pub(crate) const CORE_DEV_FIELDS: [u16; 24] = [
     FI_DEV_ENFORCED_POWER_LIMIT,
     FI_DEV_PCIE_REPLAY_COUNTER,
     FI_DEV_GPU_UTIL,
+    FI_DEV_ENC_UTIL,
+    FI_DEV_DEC_UTIL,
     FI_DEV_XID_ERRORS,
     FI_DEV_PCIE_LINK_GEN,
     FI_DEV_PCIE_LINK_WIDTH,
@@ -491,7 +495,7 @@ mod tests {
     fn field_groups_fit_within_dcgm_per_group_limit_and_are_disjoint() {
         let max_per_group = sys::DCGM_MAX_FIELD_IDS_PER_FIELD_GROUP as usize;
         assert_eq!(max_per_group, 128);
-        assert_eq!(CORE_DEV_FIELDS.len(), 24);
+        assert_eq!(CORE_DEV_FIELDS.len(), 26);
         assert_eq!(NVLINK_ERROR_FIELDS.len(), 72);
         assert_eq!(ALL_PROFILING_FIELDS.len(), 52);
         assert_eq!(PRIMARY_PROFILING_FIELDS.len(), 46);
@@ -508,7 +512,7 @@ mod tests {
 
         assert_eq!(
             core_set.len(),
-            24,
+            26,
             "CORE_DEV_FIELDS has duplicate or zero IDs"
         );
         assert_eq!(
@@ -535,8 +539,8 @@ mod tests {
         assert_eq!(
             CORE_DEV_FIELDS,
             [
-                50, 54, 57, 67, 100, 112, 113, 114, 140, 150, 155, 164, 202, 203, 230, 237, 238,
-                250, 252, 310, 311, 392, 393, 395
+                50, 54, 57, 67, 100, 112, 113, 114, 140, 150, 155, 164, 202, 203, 206, 207, 230,
+                237, 238, 250, 252, 310, 311, 392, 393, 395
             ]
         );
         assert_eq!(MIG_MEM_FIELDS, [250, 252]);

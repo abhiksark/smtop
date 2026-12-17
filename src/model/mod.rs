@@ -1607,6 +1607,7 @@ mod tests {
                 gpu_instance: None,
                 used_bytes: Some(37 * GIB),
                 share: Some(0.0),
+                ..GpuProcess::default()
             },
             GpuProcess {
                 pid: 9004,
@@ -1614,6 +1615,7 @@ mod tests {
                 gpu_instance: None,
                 used_bytes: Some(37 * GIB),
                 share: Some(0.0),
+                ..GpuProcess::default()
             },
         ]);
 
@@ -1893,6 +1895,7 @@ mod tests {
                 gpu_instance: None,
                 used_bytes: Some(10 * GIB),
                 share: None,
+                ..GpuProcess::default()
             },
             GpuProcess {
                 pid: 102,
@@ -1900,6 +1903,7 @@ mod tests {
                 gpu_instance: None,
                 used_bytes: Some(10 * GIB),
                 share: None,
+                ..GpuProcess::default()
             },
             GpuProcess {
                 pid: 103,
@@ -1907,6 +1911,7 @@ mod tests {
                 gpu_instance: None,
                 used_bytes: Some(10 * GIB),
                 share: None,
+                ..GpuProcess::default()
             },
         ]);
         let mut g0 = base_gpu(0);
@@ -2032,6 +2037,7 @@ mod tests {
                 gpu_instance: None,
                 used_bytes: Some(10 * GIB),
                 share: None,
+                ..GpuProcess::default()
             }]),
             host: HostSample {
                 procs: vec![ProcInfo {
@@ -2200,6 +2206,7 @@ mod tests {
                 gpu_instance: Some(1),
                 used_bytes: Some(20 * GIB),
                 share: None,
+                ..GpuProcess::default()
             },
             GpuProcess {
                 pid: 102,
@@ -2207,6 +2214,7 @@ mod tests {
                 gpu_instance: Some(2),
                 used_bytes: Some(20 * GIB),
                 share: None,
+                ..GpuProcess::default()
             },
             GpuProcess {
                 pid: 103,
@@ -2214,6 +2222,7 @@ mod tests {
                 gpu_instance: Some(1),
                 used_bytes: Some(20 * GIB),
                 share: None,
+                ..GpuProcess::default()
             },
             GpuProcess {
                 pid: 104,
@@ -2221,6 +2230,7 @@ mod tests {
                 gpu_instance: Some(2),
                 used_bytes: Some(20 * GIB),
                 share: None,
+                ..GpuProcess::default()
             },
         ]);
         let mut mig_model = Model::new();
@@ -2393,6 +2403,7 @@ mod tests {
                     gpu_instance: None,
                     used_bytes: Some(20 * GIB),
                     share: None,
+                    ..Default::default()
                 });
             }
             (hp, ProcessList::Listed(gp))
@@ -2492,6 +2503,7 @@ mod tests {
                     gpu_instance: None,
                     used_bytes: Some(20 * GIB),
                     share: None,
+                    ..Default::default()
                 })
                 .collect(),
         );

@@ -599,4 +599,33 @@ mod tests {
         assert!(empty.gpus.is_empty());
         assert_eq!(empty.processes, ProcessList::Listed(Vec::new()));
     }
+
+    #[test]
+    fn demo_gpus_report_h100_nvdec_and_unsupported_nvenc() {
+        for scenario in [Scenario::Train, Scenario::Infer] {
+            let s = DemoSource::new(DemoConfig {
+                scenario,
+                gpus: 4,
+                mig: true,
+            })
+            .sample()
+            .unwrap();
+            assert!(s.gpus.iter().all(|g| g.enc_util == Reading::Unsupported));
+            assert!(
+                s.gpus
+                    .iter()
+                    .all(|g| matches!(g.dec_util, Reading::Value(v) if (0.0..=1.0).contains(&v)))
+            );
+            assert!(
+                s.gpus
+                    .iter()
+                    .any(|g| matches!(g.dec_util, Reading::Value(v) if v > 0.0))
+            );
+            let ProcessList::Listed(procs) = &s.processes else {
+                panic!("expected demo processes");
+            };
+            assert!(procs.iter().all(|p| p.enc_share.is_none()));
+            assert!(procs.iter().any(|p| p.dec_share.is_some_and(|v| v > 0.0)));
+        }
+    }
 }

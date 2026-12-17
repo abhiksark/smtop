@@ -97,6 +97,10 @@ pub struct RankGpuUsage {
     pub used_bytes: Option<u64>,
     /// Driver per-process `GPU` utilization share (`0.0..=1.0`), when reported.
     pub share: Option<f32>,
+    /// Driver per-process `NVENC` utilization share (`0.0..=1.0`), when reported.
+    pub enc_share: Option<f32>,
+    /// Driver per-process `NVDEC` utilization share (`0.0..=1.0`), when reported.
+    pub dec_share: Option<f32>,
 }
 
 /// One `GPU`-holding process belonging to a [`Job`].
@@ -116,6 +120,10 @@ pub struct JobRank {
     pub gpu_mem_bytes: u64,
     /// Mean driver `GPU` utilization share across `usages`, when available.
     pub mean_share: Option<f32>,
+    /// Mean driver `NVENC` utilization share across `usages`, when available.
+    pub mean_enc_share: Option<f32>,
+    /// Mean driver `NVDEC` utilization share across `usages`, when available.
+    pub mean_dec_share: Option<f32>,
 }
 
 /// A grouped workload consisting of a root process, its `GPU`-holding ranks, and worker summary.
@@ -452,6 +460,8 @@ fn collect_usages(
             gpu_instance: gp.gpu_instance,
             used_bytes: gp.used_bytes,
             share: gp.share,
+            enc_share: gp.enc_share,
+            dec_share: gp.dec_share,
         });
     }
     usages_by_pid
@@ -665,6 +675,16 @@ fn occupies_disjoint_targets(
     true
 }
 
+fn mean_option_f32(values: impl Iterator<Item = Option<f32>>) -> Option<f32> {
+    let mut sum = 0.0_f32;
+    let mut count = 0.0_f32;
+    for value in values.flatten() {
+        sum += value;
+        count += 1.0;
+    }
+    (count > 0.0).then(|| sum / count)
+}
+
 fn build_job(
     root_pid: u32,
     member_pids: &[u32],
@@ -690,15 +710,9 @@ fn build_job(
             .fold(0u64, |acc, u| acc.saturating_add(u.used_bytes.unwrap_or(0)));
         job_mem = job_mem.saturating_add(gpu_mem_bytes);
 
-        let mut share_sum = 0.0_f32;
-        let mut share_count = 0.0_f32;
-        for u in &usages {
-            if let Some(s) = u.share {
-                share_sum += s;
-                share_count += 1.0;
-            }
-        }
-        let mean_share = (share_count > 0.0).then(|| share_sum / share_count);
+        let mean_share = mean_option_f32(usages.iter().map(|u| u.share));
+        let mean_enc_share = mean_option_f32(usages.iter().map(|u| u.enc_share));
+        let mean_dec_share = mean_option_f32(usages.iter().map(|u| u.dec_share));
         let proc_info = proc_by_pid.get(&pid).copied().cloned();
         let local_rank = proc_info.as_ref().and_then(|p| p.local_rank);
 
@@ -710,6 +724,8 @@ fn build_job(
             usages,
             gpu_mem_bytes,
             mean_share,
+            mean_enc_share,
+            mean_dec_share,
         });
     }
 
@@ -2079,6 +2095,7 @@ mod tests {
                 gpu_instance: None,
                 used_bytes: Some(70 << 30),
                 share: Some(0.95),
+                ..Default::default()
             });
             // Two dataloader workers per rank (16 total).
             for w in 0..2u32 {
@@ -2156,6 +2173,7 @@ mod tests {
                 gpu_instance: None,
                 used_bytes: Some(37 << 30),
                 share: Some(0.5),
+                ..GpuProcess::default()
             },
             GpuProcess {
                 pid: 9001,
@@ -2163,6 +2181,7 @@ mod tests {
                 gpu_instance: None,
                 used_bytes: Some(37 << 30),
                 share: Some(0.5),
+                ..GpuProcess::default()
             },
             GpuProcess {
                 pid: 9003,
@@ -2170,6 +2189,7 @@ mod tests {
                 gpu_instance: None,
                 used_bytes: Some(20 << 30),
                 share: Some(0.4),
+                ..GpuProcess::default()
             },
             GpuProcess {
                 pid: 9002,
@@ -2177,6 +2197,7 @@ mod tests {
                 gpu_instance: None,
                 used_bytes: Some(20 << 30),
                 share: Some(0.4),
+                ..GpuProcess::default()
             },
         ];
 
@@ -2232,6 +2253,7 @@ mod tests {
                 gpu_instance: None,
                 used_bytes: Some(10 << 30),
                 share: None,
+                ..GpuProcess::default()
             },
             GpuProcess {
                 pid: 301,
@@ -2239,6 +2261,7 @@ mod tests {
                 gpu_instance: None,
                 used_bytes: Some(10 << 30),
                 share: None,
+                ..GpuProcess::default()
             },
             GpuProcess {
                 pid: 400,
@@ -2246,6 +2269,7 @@ mod tests {
                 gpu_instance: None,
                 used_bytes: Some(5 << 30),
                 share: None,
+                ..GpuProcess::default()
             },
             GpuProcess {
                 pid: 999,
@@ -2253,6 +2277,7 @@ mod tests {
                 gpu_instance: None,
                 used_bytes: None,
                 share: None,
+                ..GpuProcess::default()
             },
         ];
 
@@ -2319,43 +2344,14 @@ mod tests {
                 None,
             ),
         ];
-        let gpu_procs = vec![
-            GpuProcess {
-                pid: 500,
-                gpu_uuid: "GPU-0".to_owned(),
-                gpu_instance: None,
-                used_bytes: None,
-                share: None,
-            },
-            GpuProcess {
-                pid: 600,
-                gpu_uuid: "GPU-1".to_owned(),
-                gpu_instance: None,
-                used_bytes: None,
-                share: None,
-            },
-            GpuProcess {
-                pid: 700,
-                gpu_uuid: "GPU-2".to_owned(),
-                gpu_instance: None,
-                used_bytes: None,
-                share: None,
-            },
-            GpuProcess {
-                pid: 800,
-                gpu_uuid: "GPU-3".to_owned(),
-                gpu_instance: None,
-                used_bytes: None,
-                share: None,
-            },
-            GpuProcess {
-                pid: 900,
-                gpu_uuid: "GPU-4".to_owned(),
-                gpu_instance: None,
-                used_bytes: None,
-                share: None,
-            },
-        ];
+        let gpu_procs: Vec<GpuProcess> = [(500, 0), (600, 1), (700, 2), (800, 3), (900, 4)]
+            .into_iter()
+            .map(|(pid, idx)| GpuProcess {
+                pid,
+                gpu_uuid: format!("GPU-{idx}"),
+                ..GpuProcess::default()
+            })
+            .collect();
         let jobs = group_jobs(&gpus, &ProcessList::Listed(gpu_procs), &host_procs);
         assert_eq!(jobs.len(), 5);
         assert_eq!(jobs[0].name, "torchrun run.py");
@@ -2441,6 +2437,7 @@ mod tests {
                 gpu_instance: None,
                 used_bytes: Some(40 << 30),
                 share: Some(0.5),
+                ..Default::default()
             })
             .collect();
 
@@ -2493,6 +2490,7 @@ mod tests {
                 gpu_instance: None,
                 used_bytes: Some(40 << 30),
                 share: None,
+                ..Default::default()
             });
         }
         group_jobs(&gpus, &ProcessList::Listed(gpu_procs), &host_procs)
@@ -2718,6 +2716,7 @@ mod tests {
                 gpu_instance: None,
                 used_bytes: Some(60 << 30),
                 share: None,
+                ..Default::default()
             });
         }
         let slurm_jobs = group_jobs(&gpus, &ProcessList::Listed(slurm_gpu_procs), &slurm_hosts);
@@ -2763,6 +2762,7 @@ mod tests {
                 gpu_instance: None,
                 used_bytes: Some(40 << 30),
                 share: None,
+                ..Default::default()
             });
         }
         let wrap_jobs = group_jobs(
@@ -2895,6 +2895,7 @@ mod tests {
                 gpu_instance: None,
                 used_bytes: Some(40 << 30),
                 share: None,
+                ..Default::default()
             });
         }
         group_jobs(&gpus, &ProcessList::Listed(gpu_procs), &host_procs)
@@ -3261,6 +3262,7 @@ mod tests {
                 gpu_instance: None,
                 used_bytes: Some(30 << 30),
                 share: None,
+                ..Default::default()
             });
         }
         let c_jobs = group_jobs(&gpus, &ProcessList::Listed(c_gprocs), &c_hosts);
@@ -3574,11 +3576,47 @@ mod tests {
                 gpu_instance: None,
                 used_bytes: Some(20 << 30),
                 share: None,
+                ..Default::default()
             });
         }
         assert_eq!(
             group_jobs(&gpus, &ProcessList::Listed(sweep_gpu_procs), &sweep_hosts).len(),
             4
         );
+    }
+
+    #[test]
+    fn aggregates_rank_mean_encoder_and_decoder_shares() {
+        let gpus = make_gpus(2);
+        let hosts = vec![
+            proc_entry(1, 0, "systemd", Some("/sbin/init"), None, 0.0, None),
+            proc_entry(500, 1, "ffmpeg", Some("ffmpeg -i in.mp4"), None, 1.5, None),
+        ];
+        let gpu_procs = vec![
+            GpuProcess {
+                pid: 500,
+                gpu_uuid: "GPU-0".to_owned(),
+                gpu_instance: None,
+                used_bytes: Some(4 << 30),
+                share: Some(0.20),
+                enc_share: Some(0.40),
+                dec_share: Some(0.80),
+            },
+            GpuProcess {
+                pid: 500,
+                gpu_uuid: "GPU-1".to_owned(),
+                gpu_instance: None,
+                used_bytes: Some(4 << 30),
+                share: Some(0.60),
+                enc_share: None,
+                dec_share: Some(0.20),
+            },
+        ];
+        let jobs = group_jobs(&gpus, &ProcessList::Listed(gpu_procs), &hosts);
+        assert_eq!(jobs.len(), 1);
+        let rank = &jobs[0].ranks[0];
+        assert!((rank.mean_share.unwrap() - 0.40).abs() < 1e-6);
+        assert!((rank.mean_enc_share.unwrap() - 0.40).abs() < 1e-6);
+        assert!((rank.mean_dec_share.unwrap() - 0.50).abs() < 1e-6);
     }
 }

@@ -19,7 +19,15 @@ updates:
     directory: /fuzz
     schedule:
       interval: weekly
+    allow:
+      # Only update fuzz-specific crates; smtop dependencies are managed at /.
+      - dependency-name: libfuzzer-sys
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    groups:
+      # Batch weekly action updates and keep github/codeql-action/* in sync.
+      github-actions:
+        patterns:
+          - "*"

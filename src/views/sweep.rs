@@ -501,6 +501,7 @@ fn assert_degraded_matrix(degraded: &Model, dcgm: DcgmStatus) {
                             clock: "23:59:59".to_owned(),
                             stack: vec![ViewId::Overview],
                             selected_alert: usize::try_from(sel).unwrap(),
+                            show_media: sel % 2 == 1,
                         };
                         for &(w, h) in &[(40, 10), (80, 24), (120, 36), (185, 48)] {
                             let frame = render_screen(degraded, &st, w, h);
@@ -542,16 +543,14 @@ fn degraded_pcie_fp8_nvml_paused_and_color_schemes_render_cleanly() {
         GpuProcess {
             pid: 5500,
             gpu_uuid: "GPU-pcie-0".to_owned(),
-            gpu_instance: None,
             used_bytes: Some(24 * GIB),
             share: Some(0.55),
+            ..Default::default()
         },
         GpuProcess {
             pid: 9999,
             gpu_uuid: "GPU-pcie-1".to_owned(),
-            gpu_instance: None,
-            used_bytes: None,
-            share: None,
+            ..Default::default()
         },
     ]);
 
@@ -628,5 +627,34 @@ fn degraded_pcie_fp8_nvml_paused_and_color_schemes_render_cleanly() {
             procs_mode,
         ));
         assert_degraded_matrix(&degraded, dcgm);
+    }
+}
+
+#[test]
+fn media_views_render_with_zero_cuts_across_all_sweep_dimensions() {
+    let model = prewarm_demo_model(Scenario::Infer, 8, true);
+    for &view in &[ViewId::Overview, ViewId::Detail, ViewId::Processes] {
+        for &w in &SWEEP_WIDTHS {
+            for &h in &SWEEP_HEIGHTS {
+                let st = ViewState {
+                    view,
+                    selected_gpu: 2,
+                    show_media: true,
+                    ..ViewState::default()
+                };
+                let frame = render_screen(&model, &st, w, h);
+                assert_eq!(frame.lines.len(), h);
+                assert!(
+                    frame.cuts.is_empty(),
+                    "media {view:?} {w}x{h}: {:?}",
+                    frame.cuts
+                );
+                assert!(
+                    frame.vertical_overflows.is_empty(),
+                    "media {view:?} {w}x{h}: {:?}",
+                    frame.vertical_overflows
+                );
+            }
+        }
     }
 }

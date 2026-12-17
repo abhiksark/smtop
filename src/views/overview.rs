@@ -11,7 +11,7 @@ use ratatui::style::{Modifier, Style};
 
 use crate::layout::{
     FittedColumn, OverviewCol, allocate_overview, fit_columns, inner_height, inner_width,
-    overview_columns, overview_split, window_start,
+    overview_columns_with_media, overview_split, window_start,
 };
 use crate::model::jobs::format_gpu_list;
 use crate::model::{GpuState, Job, MigState, TimelineMetric};
@@ -101,43 +101,24 @@ fn render_gpu_table_row(
     let throttled =
         (gpu.latest.clocks.event_reasons.value().unwrap_or(0) & reasons::SW_POWER_CAP) != 0;
 
+    let ratio = |val: Option<f32>, w: usize, hue: MetricHue| {
+        metric_ratio_cell(val, w, ctx.state.scheme, ctx.state.depth, hue, &pal)
+    };
     let mut spans = Vec::with_capacity(cols.len() * 3);
     for col in cols {
         let w = col.width;
         match col.id {
             OverviewCol::Gpu => spans.extend(render_gpu_index_cell(gpu, on, w, ctx)),
-            OverviewCol::Sm => spans.extend(metric_ratio_cell(
-                gpu.latest.prof.sm_active.value(),
-                w,
-                ctx.state.scheme,
-                ctx.state.depth,
-                MetricHue::Sm,
-                &pal,
-            )),
-            OverviewCol::Tensor => spans.extend(metric_ratio_cell(
-                gpu.latest.prof.tensor.value(),
-                w,
-                ctx.state.scheme,
-                ctx.state.depth,
-                MetricHue::Tensor,
-                &pal,
-            )),
-            OverviewCol::Dram => spans.extend(metric_ratio_cell(
-                gpu.latest.prof.dram.value(),
-                w,
-                ctx.state.scheme,
-                ctx.state.depth,
-                MetricHue::Dram,
-                &pal,
-            )),
-            OverviewCol::Nvlink => spans.extend(metric_ratio_cell(
-                nv_reading,
-                w,
-                ctx.state.scheme,
-                ctx.state.depth,
-                MetricHue::Nvlink,
-                &pal,
-            )),
+            OverviewCol::Sm => {
+                spans.extend(ratio(gpu.latest.prof.sm_active.value(), w, MetricHue::Sm));
+            }
+            OverviewCol::Tensor => {
+                spans.extend(ratio(gpu.latest.prof.tensor.value(), w, MetricHue::Tensor));
+            }
+            OverviewCol::Dram => {
+                spans.extend(ratio(gpu.latest.prof.dram.value(), w, MetricHue::Dram));
+            }
+            OverviewCol::Nvlink => spans.extend(ratio(nv_reading, w, MetricHue::Nvlink)),
             OverviewCol::Memory => spans.extend(memory_cell(
                 gpu.latest.fb_used_bytes,
                 gpu.latest.fb_total_bytes,
@@ -148,6 +129,12 @@ fn render_gpu_table_row(
             )),
             OverviewCol::Power => spans.extend(power_cell(gpu.latest.power_w, throttled, w, &pal)),
             OverviewCol::Temp => spans.extend(temp_cell(gpu.latest.gpu_temp_c, w, &pal)),
+            OverviewCol::Enc => {
+                spans.extend(ratio(gpu.latest.enc_util.value(), w, MetricHue::Media));
+            }
+            OverviewCol::Dec => {
+                spans.extend(ratio(gpu.latest.dec_util.value(), w, MetricHue::Media));
+            }
             OverviewCol::Hint => {
                 let hint_style = Style::new().fg(pal.tone(hint_tone_to_ui(gpu.hint.tone)));
                 if w >= 2 {
@@ -233,7 +220,9 @@ fn render_mig_table_row(
                 MetricHue::Dram,
                 &pal,
             )),
-            OverviewCol::Nvlink => spans.extend(dash_cell(w, dim_style)),
+            OverviewCol::Nvlink | OverviewCol::Enc | OverviewCol::Dec => {
+                spans.extend(dash_cell(w, dim_style));
+            }
             OverviewCol::Memory => spans.extend(memory_cell(
                 mig.latest.fb_used_bytes,
                 mig.latest.fb_total_bytes,
@@ -302,7 +291,10 @@ fn render_gpu_table_box(
         })
         .unwrap_or(0);
     let st = window_start(entries.len(), vis, sel_entry);
-    let cols = fit_columns(overview_columns(ctx.model.has_nvlink()), iw);
+    let cols = fit_columns(
+        overview_columns_with_media(ctx.model.has_nvlink(), ctx.state.show_media),
+        iw,
+    );
 
     let dim_style = Style::new().fg(pal.dim);
     let mut lines = Vec::with_capacity(ih);
@@ -1153,6 +1145,7 @@ mod tests {
                 gpu_instance: None,
                 used_bytes: Some(20 << 30),
                 share: None,
+                ..Default::default()
             });
         }
         model.ingest(Snapshot {
@@ -1224,6 +1217,7 @@ mod tests {
             gpu_instance: Some(0),
             used_bytes: Some(5 << 30),
             share: None,
+            ..GpuProcess::default()
         }];
         for i in 0..6_u32 {
             procs.push(mk_p(81 + i, 80, "alice", "python", Some(i)));
@@ -1236,6 +1230,7 @@ mod tests {
                 gpu_instance: None,
                 used_bytes: Some(40 << 30),
                 share: None,
+                ..Default::default()
             });
         }
         let gpus: Vec<GpuSample> = (0..8_u32)
@@ -1336,6 +1331,7 @@ mod tests {
                     gpu_instance: None,
                     used_bytes: Some(20 << 30),
                     share: None,
+                    ..Default::default()
                 });
             }
         }
@@ -1374,6 +1370,55 @@ mod tests {
         assert!(
             two_txt.contains("GPU6-7 stragglers") && two_txt.contains("rank stalled"),
             "{two_txt}"
+        );
+    }
+
+    #[test]
+    fn overview_optional_media_columns_show_enc_and_dec_only_when_enabled() {
+        use crate::cli::Scenario;
+        use crate::model::Model;
+        use crate::source::Source;
+        use crate::source::demo::{DemoConfig, DemoSource};
+        use crate::views::{ViewState, render_screen};
+
+        let mut demo = DemoSource::new(DemoConfig {
+            scenario: Scenario::Infer,
+            gpus: 4,
+            mig: true,
+        });
+        let mut model = Model::new();
+        let mut snap = demo.sample().unwrap();
+        snap.gpus[2].enc_util = crate::snapshot::Reading::Value(0.35);
+        snap.gpus[2].dec_util = crate::snapshot::Reading::Value(0.62);
+        model.ingest(snap);
+
+        let default_frame = render_screen(&model, &ViewState::default(), 140, 36);
+        let default_txt: String = default_frame
+            .lines
+            .iter()
+            .map(CellLine::plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!default_txt.contains("Enc") && !default_txt.contains("Dec"));
+
+        let media_state = ViewState {
+            show_media: true,
+            ..ViewState::default()
+        };
+        let media_frame = render_screen(&model, &media_state, 140, 36);
+        assert!(media_frame.cuts.is_empty(), "{:?}", media_frame.cuts);
+        let media_txt: String = media_frame
+            .lines
+            .iter()
+            .map(CellLine::plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            media_txt.contains("Enc")
+                && media_txt.contains("Dec")
+                && media_txt.contains("35%")
+                && media_txt.contains("62%"),
+            "{media_txt}"
         );
     }
 }

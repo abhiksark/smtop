@@ -344,6 +344,7 @@ pub fn render_footer(width: usize, pal: &Palette) -> CellLine {
             ("?", "why"),
             ("a", "alerts"),
             ("m", "metric"),
+            ("e", "media"),
             ("c", "color"),
             ("p", "counters"),
             ("\u{2423}", "pause"),
@@ -625,7 +626,12 @@ mod tests {
     fn footer_steps_down_from_full_to_minimal_with_zero_cuts() {
         let pal = Palette::default();
         let full = render_footer(120, &pal).plain_text();
-        assert!(full.contains("counters") && full.contains("color") && full.contains("quit"));
+        assert!(
+            full.contains("counters")
+                && full.contains("color")
+                && full.contains("media")
+                && full.contains("quit")
+        );
 
         let compact = render_footer(40, &pal).plain_text();
         assert!(compact.contains("detail") && compact.contains("why") && compact.contains("back"));

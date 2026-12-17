@@ -69,6 +69,7 @@ If you run `smtop doctor` to report a problem, check the output before sharing i
 | `--demo [train\|infer]` | Run on deterministic synthetic data (`train` default, or `infer`). |
 | `--gpus <1..8>` | Number of simulated GPUs in `--demo` mode (default `8`). |
 | `--mig` | Simulate MIG slices on GPUs 0 and 1 in `--demo` mode. |
+| `--media` | Show optional video encoder/decoder (`NVENC`/`NVDEC`) utilization columns and pipes (also toggleable at runtime with `e`). |
 
 ### Views and keys
 
@@ -81,6 +82,7 @@ If you run `smtop doctor` to report a problem, check the output before sharing i
 | `?` | Toggle **Why**, showing the matched rule, 10-second median numbers, and within-job peer comparison behind the selected GPU's hint. |
 | `a` (or click `+N more`) | Toggle **Alerts**, listing active and 60-second retained alerts in full sentences. |
 | `m` (or click Timeline metric) | Cycle the **Timeline** heat-strip metric (`SM active`, `Tensor`, `HBM bw`, `NVLink`, `Power`). |
+| `e` | Toggle optional video encoder/decoder (`NVENC`/`NVDEC`) utilization in Overview, GPU detail, and Processes. |
 | `Space` | Pause the display while background sampling continues; unpausing jumps to the latest sample. |
 | `c` | Cycle the color scheme (`metric` → `heat` → `state`). |
 | `p` | Release or retake DCGM GPU profiling counters so Nsight Compute or Nsight Systems can profile without closing smtop. |

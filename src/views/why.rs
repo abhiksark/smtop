@@ -252,6 +252,7 @@ mod tests {
                     gpu_instance: None,
                     used_bytes: Some(10 << 30),
                     share: None,
+                    ..Default::default()
                 })
                 .collect(),
         );

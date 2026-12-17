@@ -351,29 +351,41 @@ fn sample_value_to_u32(value: &SampleValue) -> Option<u32> {
     parsed.filter(|&v| v > 0)
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct ProcessUtilShares {
+    sm: Option<f32>,
+    enc: Option<f32>,
+    dec: Option<f32>,
+}
+
 fn read_utilization_shares(
     dev: &dyn DeviceOps,
     gpu_uuid: &str,
     last_util_ts: &mut HashMap<String, u64>,
-) -> HashMap<u32, f32> {
+) -> HashMap<u32, ProcessUtilShares> {
     let prev_ts = last_util_ts.get(gpu_uuid).copied();
     let Ok(samples) = dev.process_utilization_stats(prev_ts) else {
         return HashMap::new();
     };
 
     let mut max_ts = prev_ts;
-    let mut latest_by_pid: HashMap<u32, (u64, f32)> = HashMap::new();
+    let mut latest_by_pid: HashMap<u32, (u64, ProcessUtilShares)> = HashMap::new();
 
     for sample in samples {
         max_ts = Some(max_ts.map_or(sample.timestamp, |cur| cur.max(sample.timestamp)));
-        let Some(share) = sm_util_to_share(sample.sm_util) else {
-            continue;
+        let shares = ProcessUtilShares {
+            sm: util_to_share(sample.sm_util),
+            enc: util_to_share(sample.enc_util),
+            dec: util_to_share(sample.dec_util),
         };
+        if shares.sm.is_none() && shares.enc.is_none() && shares.dec.is_none() {
+            continue;
+        }
         let replace = latest_by_pid
             .get(&sample.pid)
             .is_none_or(|&(ts, _)| sample.timestamp >= ts);
         if replace {
-            latest_by_pid.insert(sample.pid, (sample.timestamp, share));
+            latest_by_pid.insert(sample.pid, (sample.timestamp, shares));
         }
     }
 
@@ -383,37 +395,42 @@ fn read_utilization_shares(
 
     latest_by_pid
         .into_iter()
-        .map(|(pid, (_, share))| (pid, share))
+        .map(|(pid, (_, shares))| (pid, shares))
         .collect()
 }
 
-fn sm_util_to_share(sm_util: u32) -> Option<f32> {
-    if sm_util == u32::MAX {
+fn util_to_share(util: u32) -> Option<f32> {
+    if util == u32::MAX {
         return None;
     }
     #[allow(clippy::cast_precision_loss)]
-    let share = (sm_util as f32 / 100.0).clamp(0.0, 1.0);
+    let share = (util as f32 / 100.0).clamp(0.0, 1.0);
     Some(share)
 }
 
 fn collect_device_processes(
     dev: &dyn DeviceOps,
     gpu_uuid: &str,
-    shares: &HashMap<u32, f32>,
+    shares: &HashMap<u32, ProcessUtilShares>,
 ) -> Option<Vec<GpuProcess>> {
     let procs = dev.running_compute_processes().ok()?;
     Some(
         procs
             .into_iter()
-            .map(|proc_info| GpuProcess {
-                pid: proc_info.pid,
-                gpu_uuid: gpu_uuid.to_owned(),
-                gpu_instance: proc_info.gpu_instance_id,
-                used_bytes: match proc_info.used_gpu_memory {
-                    UsedGpuMemory::Used(bytes) => Some(bytes),
-                    UsedGpuMemory::Unavailable => None,
-                },
-                share: shares.get(&proc_info.pid).copied(),
+            .map(|proc_info| {
+                let util = shares.get(&proc_info.pid).copied().unwrap_or_default();
+                GpuProcess {
+                    pid: proc_info.pid,
+                    gpu_uuid: gpu_uuid.to_owned(),
+                    gpu_instance: proc_info.gpu_instance_id,
+                    used_bytes: match proc_info.used_gpu_memory {
+                        UsedGpuMemory::Used(bytes) => Some(bytes),
+                        UsedGpuMemory::Unavailable => None,
+                    },
+                    share: util.sm,
+                    enc_share: util.enc,
+                    dec_share: util.dec,
+                }
             })
             .collect(),
     )
@@ -423,7 +440,7 @@ fn collect_device_processes(
 fn enrich_mig(
     dev: &dyn DeviceOps,
     gpu: &mut GpuSample,
-    shares: &HashMap<u32, f32>,
+    shares: &HashMap<u32, ProcessUtilShares>,
     gpu_procs: &mut Vec<GpuProcess>,
 ) -> bool {
     let count = dev.mig_device_count().unwrap_or(0);
@@ -1065,8 +1082,8 @@ mod tests {
             timestamp,
             sm_util,
             mem_util: 0,
-            enc_util: 0,
-            dec_util: 0,
+            enc_util: u32::MAX,
+            dec_util: u32::MAX,
         }
     }
 
@@ -1179,6 +1196,7 @@ mod tests {
                     gpu_instance: None,
                     used_bytes: Some(16 * GIB),
                     share: Some(0.4),
+                    ..GpuProcess::default()
                 },
                 GpuProcess {
                     pid: 1001,
@@ -1186,6 +1204,7 @@ mod tests {
                     gpu_instance: None,
                     used_bytes: Some(8 * GIB),
                     share: None,
+                    ..GpuProcess::default()
                 },
             ])
         );
@@ -1444,6 +1463,7 @@ mod tests {
                     gpu_instance: None,
                     used_bytes: Some(4 * GIB),
                     share: Some(0.75),
+                    ..GpuProcess::default()
                 },
                 GpuProcess {
                     pid: 102,
@@ -1451,6 +1471,7 @@ mod tests {
                     gpu_instance: None,
                     used_bytes: None,
                     share: Some(1.0),
+                    ..GpuProcess::default()
                 },
                 GpuProcess {
                     pid: 103,
@@ -1458,6 +1479,7 @@ mod tests {
                     gpu_instance: None,
                     used_bytes: Some(GIB),
                     share: None,
+                    ..GpuProcess::default()
                 },
                 GpuProcess {
                     pid: 104,
@@ -1465,6 +1487,7 @@ mod tests {
                     gpu_instance: None,
                     used_bytes: Some(2 * GIB),
                     share: None,
+                    ..GpuProcess::default()
                 },
             ])
         );
@@ -1558,6 +1581,7 @@ mod tests {
                     gpu_instance: Some(0),
                     used_bytes: Some(3 * GIB),
                     share: Some(0.5),
+                    ..GpuProcess::default()
                 },
                 GpuProcess {
                     pid: 502,
@@ -1565,6 +1589,7 @@ mod tests {
                     gpu_instance: Some(5),
                     used_bytes: None,
                     share: Some(0.25),
+                    ..GpuProcess::default()
                 },
             ])
         );
@@ -1633,6 +1658,7 @@ mod tests {
                 gpu_instance: Some(0),
                 used_bytes: Some(15 * GIB),
                 share: None,
+                ..GpuProcess::default()
             }])
         );
     }
@@ -1766,6 +1792,7 @@ mod tests {
                     gpu_instance: Some(3),
                     used_bytes: Some(10 * GIB),
                     share: None,
+                    ..GpuProcess::default()
                 }])
             );
             assert_eq!(gpus[0].migs.len(), 1);
@@ -1897,5 +1924,53 @@ mod tests {
         let _ = reader.enrich(&mut gpus);
         assert_eq!(gpus[0].caps.nvlink_active_links, None);
         assert_eq!(gpus[0].caps.nvlink_link_speed_mbps, None);
+    }
+
+    #[test]
+    fn maps_per_process_encoder_and_decoder_utilization_shares() {
+        let mut gpu = FakeGpu::h100("GPU-MEDIA");
+        gpu.processes = Ok(vec![
+            proc_info(101, UsedGpuMemory::Used(2 * GIB)),
+            proc_info(102, UsedGpuMemory::Used(GIB)),
+        ]);
+        gpu.util_batches = Mutex::new(vec![Ok(vec![
+            ProcessUtilizationSample {
+                pid: 101,
+                timestamp: 100,
+                sm_util: 40,
+                mem_util: 10,
+                enc_util: 15,
+                dec_util: 65,
+            },
+            ProcessUtilizationSample {
+                pid: 101,
+                timestamp: 200,
+                sm_util: 50,
+                mem_util: 10,
+                enc_util: u32::MAX,
+                dec_util: 72,
+            },
+            ProcessUtilizationSample {
+                pid: 102,
+                timestamp: 200,
+                sm_util: u32::MAX,
+                mem_util: 0,
+                enc_util: 25,
+                dec_util: 80,
+            },
+        ])]);
+
+        let mut reader = reader_with(FakeBackend::new(vec![gpu]));
+        let mut gpus = [dcgm_gpu(0, "GPU-MEDIA", "NVIDIA L40S")];
+        let ProcessList::Listed(rows) = reader.enrich(&mut gpus) else {
+            panic!("expected process list");
+        };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].share, Some(0.50));
+        assert_eq!(rows[0].enc_share, None);
+        assert_eq!(rows[0].dec_share, Some(0.72));
+        assert_eq!(rows[1].share, None);
+        assert_eq!(rows[1].enc_share, Some(0.25));
+        assert_eq!(rows[1].dec_share, Some(0.80));
     }
 }

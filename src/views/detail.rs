@@ -411,7 +411,10 @@ fn build_clocks_panel_lines(ctx: &RenderCtx<'_>, gpu: &GpuState, iw: usize) -> V
     ]
 }
 
-fn select_pipe_entries(gpu: &GpuState) -> Vec<(&'static str, Reading<f32>, MetricHue)> {
+fn select_pipe_entries(
+    gpu: &GpuState,
+    show_media: bool,
+) -> Vec<(&'static str, Reading<f32>, MetricHue)> {
     let p = &gpu.latest.prof;
     let mut items = vec![
         ("HMMA", p.tensor_hmma, MetricHue::Tensor),
@@ -427,9 +430,18 @@ fn select_pipe_entries(gpu: &GpuState) -> Vec<(&'static str, Reading<f32>, Metri
         ("FP64", p.fp64, MetricHue::Sm),
         ("INT", p.int, MetricHue::Sm),
     ]);
+    if show_media {
+        items.push(("NVENC", gpu.latest.enc_util, MetricHue::Media));
+        items.push(("NVDEC", gpu.latest.dec_util, MetricHue::Media));
+    }
 
-    if items.len() > 7 {
-        let drop_candidates = ["DFMA", "FP64", "IMMA", "INT"];
+    let drop_candidates = ["DFMA", "FP64", "IMMA", "INT", "FP16"];
+    while items.len() > 7 {
+        let fallback = if show_media {
+            items.len().saturating_sub(3)
+        } else {
+            items.len() - 1
+        };
         let drop_pos = drop_candidates
             .iter()
             .find_map(|&cand| {
@@ -437,7 +449,7 @@ fn select_pipe_entries(gpu: &GpuState) -> Vec<(&'static str, Reading<f32>, Metri
                     .iter()
                     .position(|(name, r, _)| *name == cand && r.value().unwrap_or(0.0) <= 0.005)
             })
-            .unwrap_or(items.len() - 1);
+            .unwrap_or(fallback);
         items.remove(drop_pos);
     }
     items
@@ -449,7 +461,7 @@ fn build_pipes_panel_lines(ctx: &RenderCtx<'_>, gpu: &GpuState, iw: usize) -> Ve
     let dim_style = Style::new().fg(pal.dim);
     let bar_w = iw.saturating_sub(12);
 
-    select_pipe_entries(gpu)
+    select_pipe_entries(gpu, ctx.state.show_media)
         .into_iter()
         .map(|(name, reading, hue)| {
             let label = CellSpan::new(format!(" {}", pad_right(name, 6)), text_style);
@@ -676,6 +688,7 @@ fn build_health_panel_lines(
 fn build_summary_lines(
     gpu: &GpuState,
     show_nvlink: bool,
+    show_media: bool,
     width: usize,
     pal: &Palette,
 ) -> [CellLine; 3] {
@@ -709,7 +722,7 @@ fn build_summary_lines(
         if throttled { warn_style } else { text_style },
     )]);
 
-    let pipes_parts: Vec<String> = select_pipe_entries(gpu)
+    let pipes_parts: Vec<String> = select_pipe_entries(gpu, show_media)
         .into_iter()
         .map(|(name, r, _)| {
             let v = r
@@ -993,7 +1006,13 @@ pub(crate) fn render_detail(
             out.extend(ctx.hjoin(&[(w1, b1), (w2, b2)]));
         }
         DetailInfoMode::SummaryLines => {
-            out.extend(build_summary_lines(gpu, show_nvlink, width, &pal));
+            out.extend(build_summary_lines(
+                gpu,
+                show_nvlink,
+                ctx.state.show_media,
+                width,
+                &pal,
+            ));
         }
         DetailInfoMode::None => {}
     }
@@ -1064,6 +1083,7 @@ mod tests {
                     gpu_instance: None,
                     used_bytes: Some(74 << 30),
                     share: Some(0.8),
+                    ..GpuProcess::default()
                 },
                 GpuProcess {
                     pid: 202,
@@ -1071,6 +1091,7 @@ mod tests {
                     gpu_instance: None,
                     used_bytes: Some(74 << 30),
                     share: Some(0.8),
+                    ..GpuProcess::default()
                 },
             ]),
             host: HostSample {
@@ -1195,6 +1216,7 @@ mod tests {
             gpu_instance: None,
             used_bytes: Some(12 << 30),
             share: Some(0.4),
+            ..GpuProcess::default()
         }];
         for i in 0..4_u32 {
             procs.push(ProcInfo {
@@ -1211,6 +1233,7 @@ mod tests {
                 gpu_instance: None,
                 used_bytes: Some(30 << 30),
                 share: Some(0.5),
+                ..Default::default()
             });
         }
         let mut model = Model::new();
@@ -1263,6 +1286,75 @@ mod tests {
         assert!(
             d2.contains("straggler") && d2.contains("rank stalled"),
             "{d2}"
+        );
+    }
+
+    #[test]
+    fn detail_surfaces_nvenc_and_nvdec_only_when_media_enabled() {
+        use crate::snapshot::{GpuSample, Profiling, Reading, Snapshot};
+        use crate::views::ViewState;
+
+        let mut model = Model::new();
+        model.ingest(Snapshot {
+            gpus: vec![GpuSample {
+                index: 0,
+                uuid: "GPU-0".to_owned(),
+                name: "NVIDIA L40S".to_owned(),
+                prof: Profiling {
+                    sm_active: Reading::Value(0.55),
+                    tensor: Reading::Value(0.30),
+                    tensor_hmma: Reading::Value(0.25),
+                    tensor_imma: Reading::Value(0.05),
+                    dram: Reading::Value(0.40),
+                    fp32: Reading::Value(0.20),
+                    fp16: Reading::Value(0.15),
+                    int: Reading::Value(0.10),
+                    ..Profiling::default()
+                },
+                enc_util: Reading::Value(0.44),
+                dec_util: Reading::Value(0.77),
+                ..GpuSample::default()
+            }],
+            ..Snapshot::default()
+        });
+
+        let hidden = ViewState::default();
+        let mut ctx_hidden = RenderCtx::new(&model, &hidden);
+        let txt_hidden = render_detail(&mut ctx_hidden, 120, 32)
+            .iter()
+            .map(CellLine::plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!txt_hidden.contains("NVENC") && !txt_hidden.contains("NVDEC"));
+
+        let shown = ViewState {
+            show_media: true,
+            ..ViewState::default()
+        };
+        let mut ctx_wide = RenderCtx::new(&model, &shown);
+        let txt_wide = render_detail(&mut ctx_wide, 120, 32)
+            .iter()
+            .map(CellLine::plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            txt_wide.contains("NVENC")
+                && txt_wide.contains("44%")
+                && txt_wide.contains("NVDEC")
+                && txt_wide.contains("77%"),
+            "{txt_wide}"
+        );
+
+        // Compact SummaryLines mode also surfaces NVENC/NVDEC when show_media is enabled.
+        let mut ctx_compact = RenderCtx::new(&model, &shown);
+        let txt_compact = render_detail(&mut ctx_compact, 100, 14)
+            .iter()
+            .map(CellLine::plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            txt_compact.contains("NVENC 44") && txt_compact.contains("NVDEC 77"),
+            "{txt_compact}"
         );
     }
 }

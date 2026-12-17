@@ -205,6 +205,7 @@ fn sample_mig_parent(
         temp_c,
         power_w,
         gpu_util: (0.88 + rng.signed_f32() * 0.04).clamp(0.80, 0.95),
+        dec_util: (0.14 + f32::from(slot % 2) * 0.08 + parent_sm * 0.25).clamp(0.05, 0.45),
         fb_used_bytes: used_sum_bytes,
     });
     SynthesizedGpu { sample, mig_shares }
@@ -361,6 +362,11 @@ fn sample_train_gpu(
         temp_c: m.temp_c,
         power_w: m.power_w,
         gpu_util: m.util,
+        dec_util: if is_train_stalled(tick) {
+            0.0
+        } else {
+            (0.10 + f32::from(slot % 4) * 0.05 + m.sm * 0.12).clamp(0.02, 0.40)
+        },
         fb_used_bytes,
     })
 }
@@ -400,6 +406,7 @@ fn sample_infer_gpu(
             temp_c: 33.0 + rng.signed_f32() * 0.8,
             power_w: 72.0 + rng.signed_f32() * 1.6,
             gpu_util: 0.0,
+            dec_util: 0.0,
             fb_used_bytes,
         });
     }
@@ -450,6 +457,7 @@ fn sample_infer_gpu(
         temp_c: 44.0 + 30.0 * load + rng.signed_f32(),
         power_w: (130.0 + 520.0 * load + rng.signed_f32() * 8.0).clamp(120.0, 690.0),
         gpu_util: (0.30 + 0.70 * load).clamp(0.08, 0.99),
+        dec_util: (0.06 + 0.36 * load).clamp(0.02, 0.65),
         fb_used_bytes,
     })
 }
@@ -551,6 +559,7 @@ struct GpuFields {
     temp_c: f32,
     power_w: f32,
     gpu_util: f32,
+    dec_util: f32,
     fb_used_bytes: u64,
 }
 
@@ -582,6 +591,8 @@ fn assemble_gpu_sample(f: GpuFields) -> GpuSample {
         power_w: Reading::Value(f.power_w),
         power_limit_w: Reading::Value(700.0),
         gpu_util: Reading::Value(f.gpu_util.clamp(0.0, 1.0)),
+        enc_util: Reading::Unsupported,
+        dec_util: Reading::Value(f.dec_util.clamp(0.0, 1.0)),
         fb_total_bytes: Reading::Value(80 * GIB),
         fb_used_bytes: Reading::Value(f.fb_used_bytes),
         health: Health {

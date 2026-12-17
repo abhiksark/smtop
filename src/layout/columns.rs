@@ -51,6 +51,10 @@ pub enum OverviewCol {
     Power,
     /// `GPU` temperature in degrees Celsius.
     Temp,
+    /// Video encoder (`NVENC`) utilization ratio.
+    Enc,
+    /// Video decoder (`NVDEC`) utilization ratio.
+    Dec,
     /// Bottleneck hint label.
     Hint,
     /// Optional `SM` active history sparkline.
@@ -73,6 +77,8 @@ impl OverviewCol {
             Self::Memory => &["Memory", "Mem"],
             Self::Power => &["Pwr"],
             Self::Temp => &["°C"],
+            Self::Enc => &["Enc"],
+            Self::Dec => &["Dec"],
             Self::Hint => &["Hint"],
             Self::Spark => &[],
         }
@@ -138,6 +144,10 @@ pub enum ProcCol {
     Mem,
     /// Driver per-process `GPU` utilization share.
     GpuShare,
+    /// Driver per-process `NVENC` utilization share.
+    Enc,
+    /// Driver per-process `NVDEC` utilization share.
+    Dec,
     /// Host `CPU` percentage.
     Cpu,
     /// Host resident memory (`RSS`).
@@ -157,6 +167,8 @@ impl ProcCol {
             Self::Gpu => &["GPU"],
             Self::Mem => &["GPU MEM"],
             Self::GpuShare => &["GPU%*"],
+            Self::Enc => &["ENC%"],
+            Self::Dec => &["DEC%"],
             Self::Cpu => &["CPU%"],
             Self::Rss => &["RSS"],
             Self::Command => &["COMMAND"],
@@ -368,6 +380,196 @@ const OVERVIEW_COLS_SINGLE: &[ColumnDef<OverviewCol>] = &[
     },
 ];
 
+const OVERVIEW_COLS_MULTI_MEDIA: &[ColumnDef<OverviewCol>] = &[
+    ColumnDef {
+        id: OverviewCol::Gpu,
+        order: 0,
+        priority: 0,
+        steps: &[7],
+        flex: false,
+        optional: false,
+    },
+    ColumnDef {
+        id: OverviewCol::Sm,
+        order: 1,
+        priority: 1,
+        steps: &[5, 10, 12, 16],
+        flex: false,
+        optional: false,
+    },
+    ColumnDef {
+        id: OverviewCol::Tensor,
+        order: 2,
+        priority: 4,
+        steps: &[5, 10, 12, 16],
+        flex: false,
+        optional: false,
+    },
+    ColumnDef {
+        id: OverviewCol::Dram,
+        order: 3,
+        priority: 5,
+        steps: &[5, 10, 12, 16],
+        flex: false,
+        optional: false,
+    },
+    ColumnDef {
+        id: OverviewCol::Nvlink,
+        order: 4,
+        priority: 6,
+        steps: &[5, 10, 12, 16],
+        flex: false,
+        optional: false,
+    },
+    ColumnDef {
+        id: OverviewCol::Memory,
+        order: 5,
+        priority: 2,
+        steps: &[6, 8, 13, 15],
+        flex: false,
+        optional: false,
+    },
+    ColumnDef {
+        id: OverviewCol::Power,
+        order: 6,
+        priority: 8,
+        steps: &[6],
+        flex: false,
+        optional: false,
+    },
+    ColumnDef {
+        id: OverviewCol::Temp,
+        order: 7,
+        priority: 7,
+        steps: &[5],
+        flex: false,
+        optional: false,
+    },
+    ColumnDef {
+        id: OverviewCol::Enc,
+        order: 8,
+        priority: 10,
+        steps: &[5],
+        flex: false,
+        optional: false,
+    },
+    ColumnDef {
+        id: OverviewCol::Dec,
+        order: 9,
+        priority: 9,
+        steps: &[5],
+        flex: false,
+        optional: false,
+    },
+    ColumnDef {
+        id: OverviewCol::Hint,
+        order: 10,
+        priority: 3,
+        steps: &[10, 14],
+        flex: false,
+        optional: false,
+    },
+    ColumnDef {
+        id: OverviewCol::Spark,
+        order: 11,
+        priority: 11,
+        steps: &[14],
+        flex: false,
+        optional: true,
+    },
+];
+
+const OVERVIEW_COLS_SINGLE_MEDIA: &[ColumnDef<OverviewCol>] = &[
+    ColumnDef {
+        id: OverviewCol::Gpu,
+        order: 0,
+        priority: 0,
+        steps: &[7],
+        flex: false,
+        optional: false,
+    },
+    ColumnDef {
+        id: OverviewCol::Sm,
+        order: 1,
+        priority: 1,
+        steps: &[5, 10, 12, 16],
+        flex: false,
+        optional: false,
+    },
+    ColumnDef {
+        id: OverviewCol::Tensor,
+        order: 2,
+        priority: 4,
+        steps: &[5, 10, 12, 16],
+        flex: false,
+        optional: false,
+    },
+    ColumnDef {
+        id: OverviewCol::Dram,
+        order: 3,
+        priority: 5,
+        steps: &[5, 10, 12, 16],
+        flex: false,
+        optional: false,
+    },
+    ColumnDef {
+        id: OverviewCol::Memory,
+        order: 5,
+        priority: 2,
+        steps: &[6, 8, 13, 15],
+        flex: false,
+        optional: false,
+    },
+    ColumnDef {
+        id: OverviewCol::Power,
+        order: 6,
+        priority: 8,
+        steps: &[6],
+        flex: false,
+        optional: false,
+    },
+    ColumnDef {
+        id: OverviewCol::Temp,
+        order: 7,
+        priority: 7,
+        steps: &[5],
+        flex: false,
+        optional: false,
+    },
+    ColumnDef {
+        id: OverviewCol::Enc,
+        order: 8,
+        priority: 10,
+        steps: &[5],
+        flex: false,
+        optional: false,
+    },
+    ColumnDef {
+        id: OverviewCol::Dec,
+        order: 9,
+        priority: 9,
+        steps: &[5],
+        flex: false,
+        optional: false,
+    },
+    ColumnDef {
+        id: OverviewCol::Hint,
+        order: 10,
+        priority: 3,
+        steps: &[10, 14],
+        flex: false,
+        optional: false,
+    },
+    ColumnDef {
+        id: OverviewCol::Spark,
+        order: 11,
+        priority: 11,
+        steps: &[14],
+        flex: false,
+        optional: true,
+    },
+];
+
 const LINKS_COLS: &[ColumnDef<LinksCol>] = &[
     ColumnDef {
         id: LinksCol::Gpu,
@@ -529,6 +731,97 @@ const PROC_COLS: &[ColumnDef<ProcCol>] = &[
     },
 ];
 
+const PROC_COLS_MEDIA: &[ColumnDef<ProcCol>] = &[
+    ColumnDef {
+        id: ProcCol::Pid,
+        order: 0,
+        priority: 0,
+        steps: &[8, 10],
+        flex: false,
+        optional: false,
+    },
+    ColumnDef {
+        id: ProcCol::User,
+        order: 1,
+        priority: 3,
+        steps: &[7, 11],
+        flex: false,
+        optional: false,
+    },
+    ColumnDef {
+        id: ProcCol::Container,
+        order: 2,
+        priority: 6,
+        steps: &[12],
+        flex: false,
+        optional: false,
+    },
+    ColumnDef {
+        id: ProcCol::Gpu,
+        order: 3,
+        priority: 1,
+        steps: &[6],
+        flex: false,
+        optional: false,
+    },
+    ColumnDef {
+        id: ProcCol::Mem,
+        order: 4,
+        priority: 2,
+        steps: &[8],
+        flex: false,
+        optional: false,
+    },
+    ColumnDef {
+        id: ProcCol::GpuShare,
+        order: 5,
+        priority: 4,
+        steps: &[6],
+        flex: false,
+        optional: false,
+    },
+    ColumnDef {
+        id: ProcCol::Enc,
+        order: 6,
+        priority: 9,
+        steps: &[6],
+        flex: false,
+        optional: false,
+    },
+    ColumnDef {
+        id: ProcCol::Dec,
+        order: 7,
+        priority: 8,
+        steps: &[6],
+        flex: false,
+        optional: false,
+    },
+    ColumnDef {
+        id: ProcCol::Cpu,
+        order: 8,
+        priority: 5,
+        steps: &[6],
+        flex: false,
+        optional: false,
+    },
+    ColumnDef {
+        id: ProcCol::Rss,
+        order: 9,
+        priority: 7,
+        steps: &[7],
+        flex: false,
+        optional: false,
+    },
+    ColumnDef {
+        id: ProcCol::Command,
+        order: 10,
+        priority: 0,
+        steps: &[16],
+        flex: true,
+        optional: false,
+    },
+];
+
 /// Fits `defs` into `avail_width` terminal cells using priority-stepped growth.
 ///
 /// 1. Columns are visited in ascending `priority` order (tie-broken stably).
@@ -617,10 +910,21 @@ pub fn fit_columns<Id: Copy + Eq>(
 /// Returns the overview column schema, omitting [`OverviewCol::Nvlink`] when `!multi_gpu`.
 #[must_use]
 pub const fn overview_columns(multi_gpu: bool) -> &'static [ColumnDef<OverviewCol>] {
-    if multi_gpu {
-        OVERVIEW_COLS_MULTI
-    } else {
-        OVERVIEW_COLS_SINGLE
+    overview_columns_with_media(multi_gpu, false)
+}
+
+/// Returns the overview column schema, optionally including [`OverviewCol::Enc`] and
+/// [`OverviewCol::Dec`] when `show_media` is enabled.
+#[must_use]
+pub const fn overview_columns_with_media(
+    multi_gpu: bool,
+    show_media: bool,
+) -> &'static [ColumnDef<OverviewCol>] {
+    match (multi_gpu, show_media) {
+        (true, false) => OVERVIEW_COLS_MULTI,
+        (false, false) => OVERVIEW_COLS_SINGLE,
+        (true, true) => OVERVIEW_COLS_MULTI_MEDIA,
+        (false, true) => OVERVIEW_COLS_SINGLE_MEDIA,
     }
 }
 
@@ -638,7 +942,18 @@ pub const fn links_columns(has_nvlink: bool) -> &'static [ColumnDef<LinksCol>] {
 /// Returns the processes view column schema.
 #[must_use]
 pub const fn processes_columns() -> &'static [ColumnDef<ProcCol>] {
-    PROC_COLS
+    processes_columns_with_media(false)
+}
+
+/// Returns the processes view column schema, optionally including [`ProcCol::Enc`] and
+/// [`ProcCol::Dec`] when `show_media` is enabled.
+#[must_use]
+pub const fn processes_columns_with_media(show_media: bool) -> &'static [ColumnDef<ProcCol>] {
+    if show_media {
+        PROC_COLS_MEDIA
+    } else {
+        PROC_COLS
+    }
 }
 
 /// Returns the bar width for an overview ratio cell (`col_width - 6` when `col_width >= 9`).
@@ -1145,11 +1460,31 @@ mod tests {
             (OverviewCol::Memory, 6, "Mem"),
             (OverviewCol::Power, 6, "Pwr"),
             (OverviewCol::Temp, 5, "°C"),
+            (OverviewCol::Enc, 5, "Enc"),
+            (OverviewCol::Dec, 5, "Dec"),
             (OverviewCol::Hint, 10, "Hint"),
             (OverviewCol::Spark, 20, ""),
         ] {
             assert_eq!(col.header(w), expected);
         }
+
+        let wide_media = fit_columns(overview_columns_with_media(true, true), 120);
+        assert!(wide_media.iter().any(|c| c.id == OverviewCol::Enc));
+        assert!(wide_media.iter().any(|c| c.id == OverviewCol::Dec));
+        let single_media = fit_columns(overview_columns_with_media(false, true), 120);
+        assert!(single_media.iter().any(|c| c.id == OverviewCol::Enc));
+        assert!(single_media.iter().any(|c| c.id == OverviewCol::Dec));
+        assert!(!single_media.iter().any(|c| c.id == OverviewCol::Nvlink));
+        let no_media = fit_columns(overview_columns_with_media(true, false), 120);
+        assert!(!no_media.iter().any(|c| c.id == OverviewCol::Enc));
+        assert!(!no_media.iter().any(|c| c.id == OverviewCol::Dec));
+
+        let proc_media = fit_columns(processes_columns_with_media(true), 120);
+        assert!(proc_media.iter().any(|c| c.id == ProcCol::Enc));
+        assert!(proc_media.iter().any(|c| c.id == ProcCol::Dec));
+        let proc_no_media = fit_columns(processes_columns_with_media(false), 120);
+        assert!(!proc_no_media.iter().any(|c| c.id == ProcCol::Enc));
+        assert!(!proc_no_media.iter().any(|c| c.id == ProcCol::Dec));
 
         for (col, w, expected) in [
             (LinksCol::Gpu, 6, "  GPU"),

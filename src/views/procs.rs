@@ -11,7 +11,7 @@ use ratatui::style::{Modifier, Style};
 
 use crate::layout::{
     FittedColumn, ProcCol, allocate_processes, fit_columns, inner_height, inner_width,
-    processes_columns, standard_view_bordered, window_start,
+    processes_columns_with_media, standard_view_bordered, window_start,
 };
 use crate::model::jobs::format_gpu_list;
 use crate::model::{Job, JobRank};
@@ -37,6 +37,8 @@ struct ProcEntry {
     gpus: Vec<u32>,
     mem: ValueField,
     gpu_share: ValueField,
+    enc_share: ValueField,
+    dec_share: ValueField,
     cpu: String,
     rss: ValueField,
     command: String,
@@ -117,6 +119,8 @@ fn push_job_rows(job: &Job, out: &mut Vec<ProcRow>) {
             gpus: Vec::new(),
             mem: ValueField::Text("-".to_owned()),
             gpu_share: ValueField::Text("-".to_owned()),
+            enc_share: ValueField::Text("-".to_owned()),
+            dec_share: ValueField::Text("-".to_owned()),
             cpu,
             rss,
             command,
@@ -144,6 +148,8 @@ fn push_job_rows(job: &Job, out: &mut Vec<ProcRow>) {
             gpus: Vec::new(),
             mem: ValueField::Empty,
             gpu_share: ValueField::Empty,
+            enc_share: ValueField::Empty,
+            dec_share: ValueField::Empty,
             cpu: fmt_cpu_pct(job.workers.cpu_cores),
             rss: ValueField::NumberUnit(rss_n, rss_u),
             command: cmd,
@@ -208,6 +214,14 @@ fn push_rank_row(job: &Job, rank: &JobRank, idx: usize, multi_rank: bool, out: &
         || ValueField::Text("\u{2013}".to_owned()),
         |s| ValueField::NumberUnit(round_pct_f32(s).to_string(), "%"),
     );
+    let enc_share = rank.mean_enc_share.map_or_else(
+        || ValueField::Text("\u{2013}".to_owned()),
+        |s| ValueField::NumberUnit(round_pct_f32(s).to_string(), "%"),
+    );
+    let dec_share = rank.mean_dec_share.map_or_else(
+        || ValueField::Text("\u{2013}".to_owned()),
+        |s| ValueField::NumberUnit(round_pct_f32(s).to_string(), "%"),
+    );
 
     let cpu = rank
         .proc_info
@@ -235,6 +249,8 @@ fn push_rank_row(job: &Job, rank: &JobRank, idx: usize, multi_rank: bool, out: &
         gpus: rank.gpus.clone(),
         mem,
         gpu_share,
+        enc_share,
+        dec_share,
         cpu,
         rss,
         command,
@@ -359,6 +375,22 @@ fn render_entry_spans(
             ProcCol::GpuShare => {
                 row_spans.extend(render_value_field(
                     &entry.gpu_share,
+                    w,
+                    base_num_style,
+                    dim_style,
+                ));
+            }
+            ProcCol::Enc => {
+                row_spans.extend(render_value_field(
+                    &entry.enc_share,
+                    w,
+                    base_num_style,
+                    dim_style,
+                ));
+            }
+            ProcCol::Dec => {
+                row_spans.extend(render_value_field(
+                    &entry.dec_share,
                     w,
                     base_num_style,
                     dim_style,
@@ -490,7 +522,7 @@ pub(crate) fn render_processes(
     let ih = inner_height(body_height, bordered);
 
     let rows = collect_proc_rows(ctx);
-    let cols = fit_columns(processes_columns(), iw);
+    let cols = fit_columns(processes_columns_with_media(ctx.state.show_media), iw);
 
     let footnote_txt = build_footnote_text(ctx);
     let footnote_lines = word_wrap(&footnote_txt, iw.saturating_sub(2));
@@ -626,6 +658,8 @@ mod tests {
             gpus: vec![0],
             mem: ValueField::NumberUnit("64.0".to_owned(), "G"),
             gpu_share: ValueField::NumberUnit("80".to_owned(), "%"),
+            enc_share: ValueField::Text("\u{2013}".to_owned()),
+            dec_share: ValueField::Text("\u{2013}".to_owned()),
             cpu: "150".to_owned(),
             rss: ValueField::NumberUnit("128".to_owned(), "G"),
             command: "sglang::scheduler".to_owned(),
@@ -691,9 +725,13 @@ mod tests {
                 gpu_instance: None,
                 used_bytes: Some(60 << 30),
                 share: Some(0.95),
+                enc_share: None,
+                dec_share: None,
             }],
             gpu_mem_bytes: 60 << 30,
             mean_share: Some(0.95),
+            mean_enc_share: None,
+            mean_dec_share: None,
         };
 
         let job = Job {
@@ -745,6 +783,89 @@ mod tests {
                 .chars()
                 .count(),
             8
+        );
+    }
+
+    #[test]
+    fn processes_optional_media_columns_render_enc_and_dec_shares() {
+        use crate::layout::ViewId;
+        use crate::model::Model;
+        use crate::snapshot::{GpuProcess, GpuSample, HostSample, ProcInfo, ProcessList, Snapshot};
+        use crate::views::{ViewState, render_screen};
+
+        let mut model = Model::new();
+        model.ingest(Snapshot {
+            gpus: vec![GpuSample {
+                index: 0,
+                uuid: "GPU-0".to_owned(),
+                nvml_visible: true,
+                ..GpuSample::default()
+            }],
+            processes: ProcessList::Listed(vec![GpuProcess {
+                pid: 4242,
+                gpu_uuid: "GPU-0".to_owned(),
+                gpu_instance: None,
+                used_bytes: Some(2 << 30),
+                share: Some(0.55),
+                enc_share: Some(0.28),
+                dec_share: Some(0.74),
+            }]),
+            host: HostSample {
+                procs: vec![ProcInfo {
+                    pid: 4242,
+                    ppid: 1,
+                    user: Some("alice".to_owned()),
+                    comm: "ffmpeg".to_owned(),
+                    cmdline: Some("ffmpeg -hwaccel cuda -i in.mp4 out.mp4".to_owned()),
+                    cpu_cores: 1.0,
+                    rss_bytes: Some(1 << 30),
+                    ..ProcInfo::default()
+                }],
+                ..HostSample::default()
+            },
+            ..Snapshot::default()
+        });
+
+        let hidden = render_screen(
+            &model,
+            &ViewState {
+                view: ViewId::Processes,
+                ..ViewState::default()
+            },
+            120,
+            20,
+        );
+        let hidden_txt: String = hidden
+            .lines
+            .iter()
+            .map(CellLine::plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!hidden_txt.contains("ENC%") && !hidden_txt.contains("DEC%"));
+
+        let shown = render_screen(
+            &model,
+            &ViewState {
+                view: ViewId::Processes,
+                show_media: true,
+                ..ViewState::default()
+            },
+            120,
+            20,
+        );
+        assert!(shown.cuts.is_empty(), "{:?}", shown.cuts);
+        let shown_txt: String = shown
+            .lines
+            .iter()
+            .map(CellLine::plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            shown_txt.contains("ENC%")
+                && shown_txt.contains("DEC%")
+                && shown_txt.contains("28%")
+                && shown_txt.contains("74%"),
+            "{shown_txt}"
         );
     }
 }

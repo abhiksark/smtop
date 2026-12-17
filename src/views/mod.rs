@@ -47,6 +47,8 @@ pub struct ViewState {
     pub clock: String,
     /// Highlighted alert index inside [`ViewId::Alerts`] (`0`-based).
     pub selected_alert: usize,
+    /// Whether optional video encoder/decoder (`NVENC`/`NVDEC`) utilization is shown.
+    pub show_media: bool,
 }
 
 impl Default for ViewState {
@@ -61,6 +63,7 @@ impl Default for ViewState {
             paused: false,
             clock: "00:00:00".to_owned(),
             selected_alert: 0,
+            show_media: false,
         }
     }
 }
@@ -84,6 +87,11 @@ impl ViewState {
                 })
                 .unwrap_or(ViewId::Overview),
         }
+    }
+
+    /// Toggles optional video encoder/decoder (`NVENC`/`NVDEC`) visibility.
+    pub const fn toggle_media(&mut self) {
+        self.show_media = !self.show_media;
     }
 
     /// Switches directly to a top-level view (`1`..=`4`) and clears the view stack.
